@@ -1457,6 +1457,7 @@ static void regist_hotkey(const HWND hWnd, const BOOL show_err)
 			CM_HOTKEY key;
 			if (i == 2 && !*keys[i]) continue;
 			if (!cm_hotkey_parse(keys[i], &key)) { config_hotkeys_ready = FALSE; continue; }
+			if (i == 3 && !key.caps && key.modifiers == MOD_CONTROL && key.key == 'V') continue;
 			if (key.caps || (key.modifiers & MOD_WIN)) needs_hook = TRUE;
 			else if (!RegisterHotKey(hWnd, identifiers[i], key.modifiers, key.key)) config_hotkeys_ready = FALSE;
 		}
