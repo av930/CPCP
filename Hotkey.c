@@ -88,6 +88,8 @@ static LRESULT CALLBACK capture_proc(int code, WPARAM parameter, LPARAM data)
     } else if (key->vkCode == VK_CAPITAL) capture_caps = down;
     else if (key->vkCode == VK_TAB && capture_modifiers == 0 && !capture_caps)
         return CallNextHookEx(capture_hook, code, parameter, data);
+    else if (down && capture_modifiers == 0 && !capture_caps && (key->vkCode == VK_BACK || key->vkCode == VK_DELETE))
+        SetWindowText(capture_edit, TEXT(""));
     else if (down && (capture_modifiers || capture_caps)) capture_key(key->vkCode);
     return 1;
 }

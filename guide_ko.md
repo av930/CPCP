@@ -96,9 +96,10 @@ Setting에서 이력의 최대 개수와 보관 일수, 중복 클립 처리, �
 | --- | --- |
 | `Alt+Space` | ClipManager 열기 |
 | `CapsLock+F` | FavoriteClips 열기 |
+| `Ctrl+B` | PasteNext: `Ctrl+V`로 붙여넣은 직후 누를 때마다 한 단계 이전 클립을 이어서 붙여넣기 |
 | `CapsLock+V` | PastePlus에서 붙여넣기 형식 선택 |
 
-단축키를 변경했다면 Setting에서 현재 조합을 확인하세요. CapsLock 조합은 키보드 재매핑 도구나 다른 단축키와 충돌할 수 있습니다.
+단축키를 변경했다면 Setting에서 현재 조합을 확인하세요. 단축키 입력란에서 `Backspace`나 `Delete`를 누르면 단축키가 지워집니다. PasteNext와 PastePlus는 단축키를 지우고 저장하면 기능이 꺼집니다. `Ctrl+B`는 `Ctrl+V` 직후가 아니면 원래 프로그램으로 그대로 전달되고, 그 사이에 다른 키를 누르면 PasteNext 순서가 초기화됩니다. CapsLock 조합은 키보드 재매핑 도구나 다른 단축키와 충돌할 수 있습니다.
 
 ## 문제 해결
 

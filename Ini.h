@@ -269,6 +269,7 @@ typedef struct _OPTION_INFO {
 	TCHAR config_hotkey_pasteplus[64];
 	TCHAR config_hotkey_favorites[64];
 	TCHAR config_hotkey_paste[64];
+	TCHAR config_hotkey_pastenext[64];
 	int config_paste_interval;
 	int config_exclude_audio;
 	int config_exclude_image;

@@ -37,6 +37,7 @@ void cm_config_defaults(OPTION_INFO *settings)
     lstrcpy(settings->config_hotkey_favorites, TEXT("CapsLock+F"));
     lstrcpy(settings->config_hotkey_pasteplus, TEXT("CapsLock+V"));
     lstrcpy(settings->config_hotkey_paste, TEXT("Ctrl+V"));
+    lstrcpy(settings->config_hotkey_pastenext, TEXT("Ctrl+B"));
     settings->config_exclude_text = 0;
     settings->config_exclude_richtext = 0;
     settings->config_exclude_image = 0;

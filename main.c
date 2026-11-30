@@ -2,6 +2,7 @@
 #define APP_HOTKEY_PASTEPLUS 0x7F02
 #define APP_HOTKEY_FAVORITES 0x7F03
 #define APP_HOTKEY_PASTE 0x7F04
+#define APP_HOTKEY_PASTENEXT 0x7F05
 /*
  * CPCP
  *
@@ -119,6 +120,12 @@ static DATA_INFO *paste_di;
 static HWND viewer_target;
 static BOOL config_hotkeys_ready;
 static UINT caps_combo_key;
+// PasteNext: history index pasted by the next PasteNext key, -1 while not armed by the Paste key
+static int paste_next_index = -1;
+// PasteNext key swallowed on key down; its auto-repeat and key up are swallowed too
+static DWORD paste_next_key;
+// Modifiers physically held, tracked from non-injected input so injected paste keys do not reset them
+static UINT paste_next_modifiers;
 
 // ツールメニュー情報
 typedef struct _TOOL_MENU_INFO {
@@ -1444,19 +1451,26 @@ static void regist_hotkey(const HWND hWnd, const BOOL show_err)
 		const TCHAR *keys[] = { option.config_hotkey_clipmanager, option.config_hotkey_favorites,
 			option.config_hotkey_pasteplus, option.config_hotkey_paste };
 		const int identifiers[] = { APP_HOTKEY_CLIPMANAGER, APP_HOTKEY_FAVORITES, APP_HOTKEY_PASTEPLUS, APP_HOTKEY_PASTE };
-		BOOL needs_caps = FALSE;
+		BOOL needs_hook = FALSE;
 		config_hotkeys_ready = TRUE;
 		for (i = 0; i < 4; i++) {
 			CM_HOTKEY key;
 			if (i == 2 && !*keys[i]) continue;
 			if (!cm_hotkey_parse(keys[i], &key)) { config_hotkeys_ready = FALSE; continue; }
-			if (i == 3 && !key.caps && key.modifiers == MOD_CONTROL && key.key == 'V') continue;
-			if (key.caps || (key.modifiers & MOD_WIN)) needs_caps = TRUE;
+			if (key.caps || (key.modifiers & MOD_WIN)) needs_hook = TRUE;
 			else if (!RegisterHotKey(hWnd, identifiers[i], key.modifiers, key.key)) config_hotkeys_ready = FALSE;
 		}
-		if (needs_caps && config_hotkey_hook == NULL) {
+		// PasteNext is never registered: the hook passes it through unless the Paste key armed it
+		if (*option.config_hotkey_pastenext) {
+			CM_HOTKEY key;
+			if (cm_hotkey_parse(option.config_hotkey_pastenext, &key)) needs_hook = TRUE;
+			else config_hotkeys_ready = FALSE;
+		}
+		if (needs_hook && config_hotkey_hook == NULL) {
+			paste_next_modifiers = (GetAsyncKeyState(VK_CONTROL) < 0 ? MOD_CONTROL : 0) |
+				(GetAsyncKeyState(VK_MENU) < 0 ? MOD_ALT : 0) | (GetAsyncKeyState(VK_SHIFT) < 0 ? MOD_SHIFT : 0) |
+				(GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0 ? MOD_WIN : 0);
 			config_hotkey_hook = SetWindowsHookEx(WH_KEYBOARD_LL, config_hotkey_proc, hInst, 0);
-			if (!config_hotkey_hook) config_hotkeys_ready = FALSE;
 		}
 		if (!config_hotkeys_ready) hk_err = TRUE;
 	}
@@ -1487,6 +1501,7 @@ static void unregist_hotkey(const HWND hWnd)
 	}
 	caps_lock_held = FALSE;
 	caps_combo_key = 0;
+	paste_next_key = 0;
 
 	// Action
 	for (i = 0; i < option.action_cnt; i++) {
@@ -1504,6 +1519,13 @@ static void unregist_hotkey(const HWND hWnd)
 	regist_unregist_hotkey(hWnd, regist_data.child);
 }
 
+static BOOL paste_next_match(const TCHAR *text, const DWORD virtkey)
+{
+	CM_HOTKEY key;
+	return cm_hotkey_parse(text, &key) && key.key == virtkey && key.modifiers == paste_next_modifiers &&
+		key.caps == caps_lock_held;
+}
+
 static LRESULT CALLBACK config_hotkey_proc(int nCode, WPARAM wParam, LPARAM lParam)
 {
 	KBDLLHOOKSTRUCT *key_info = (KBDLLHOOKSTRUCT *)lParam;
@@ -1512,6 +1534,36 @@ static LRESULT CALLBACK config_hotkey_proc(int nCode, WPARAM wParam, LPARAM lPar
 		if (key_info->vkCode == VK_CAPITAL) {
 			caps_lock_held = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
 			return CallNextHookEx(config_hotkey_hook, nCode, wParam, lParam);
+		}
+		if (*option.config_hotkey_pastenext) {
+			BOOL down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+			UINT modifier = 0;
+			switch (key_info->vkCode) {
+			case VK_LCONTROL: case VK_RCONTROL: case VK_CONTROL: modifier = MOD_CONTROL; break;
+			case VK_LMENU: case VK_RMENU: case VK_MENU: modifier = MOD_ALT; break;
+			case VK_LSHIFT: case VK_RSHIFT: case VK_SHIFT: modifier = MOD_SHIFT; break;
+			case VK_LWIN: case VK_RWIN: modifier = MOD_WIN; break;
+			}
+			if (modifier) {
+				if (down) paste_next_modifiers |= modifier;
+				else paste_next_modifiers &= ~modifier;
+			} else if (!down) {
+				if (paste_next_key == key_info->vkCode) {
+					paste_next_key = 0;
+					return 1;
+				}
+			} else if (paste_next_key == key_info->vkCode) {
+				return 1;
+			} else if (paste_next_index >= 0 && paste_next_match(option.config_hotkey_pastenext, key_info->vkCode)) {
+				// Each PasteNext after Paste moves one clip back in history
+				paste_next_index++;
+				paste_next_key = key_info->vkCode;
+				PostMessage(FindWindow(MAIN_WND_CLASS, MAIN_WINDOW_TITLE), WM_HOTKEY, APP_HOTKEY_PASTENEXT, 0);
+				return 1;
+			} else {
+				// Paste arms PasteNext; any other key disarms it
+				paste_next_index = paste_next_match(option.config_hotkey_paste, key_info->vkCode) ? 0 : -1;
+			}
 		}
 		if ((wParam == WM_KEYUP || wParam == WM_SYSKEYUP) && caps_combo_key == key_info->vkCode) {
 			caps_combo_key = 0;
@@ -2260,10 +2312,32 @@ static LRESULT CALLBACK main_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
 				SendMessage(hWnd, WM_ITEM_TO_CLIPBOARD, 1, (LPARAM)history_data.child)) {
 				if (hViewerWnd != NULL) ShowWindow(hViewerWnd, SW_HIDE);
 				if (GetForegroundWindow() == target) {
+					// Keep the held modifiers so PasteNext still matches after the hook is reinstalled
+					UINT held = paste_next_modifiers;
 					unregist_hotkey(hWnd);
 					sendkey_paste(target);
 					regist_hotkey(hWnd, FALSE);
+					paste_next_modifiers = held;
 				}
+			}
+		} else if (wParam == APP_HOTKEY_PASTENEXT) {
+			HWND target = GetForegroundWindow();
+			DATA_INFO *item = history_data.child;
+			int index;
+			for (index = 0; item != NULL && index < paste_next_index; index++) item = item->next;
+			if (paste_next_index <= 0) {
+				// Disarmed by another key before this message arrived
+			} else if (item == NULL) {
+				// Past the oldest clip: stay on it
+				paste_next_index--;
+				MessageBeep(MB_OK);
+			} else if (IsWindow(target) && target != hViewerWnd && target != hWnd) {
+				BOOL copied;
+				// Keep the history order so the following PasteNext walks the same list
+				suppress_clip_history = TRUE;
+				copied = item_to_clipboard(hWnd, item, FALSE);
+				suppress_clip_history = FALSE;
+				if (copied) sendkey_paste(target);
 			}
 		} else {
 			action_execute(hWnd, ACTION_TYPE_HOTKEY, (int)wParam, TRUE);

@@ -36,6 +36,8 @@
 #define WM_VIEWER_SELECT_TAB             (WM_APP + 1122)
 #define WM_VIEWER_SET_TARGET             (WM_APP + 1123)
 #define WM_VIEWER_PREPARE_HISTORY        (WM_APP + 1124)
+/* Posted on deactivation; hides the viewer only if another process still holds the foreground. */
+#define WM_VIEWER_HIDE_ON_SWITCH         (WM_APP + 1125)
 
 /* Struct */
 

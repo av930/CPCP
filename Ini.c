@@ -212,6 +212,8 @@ BOOL ini_get_option(TCHAR *err_str)
 		option.config_hotkey_favorites, sizeof(option.config_hotkey_favorites) / sizeof(TCHAR), ini_path);
 	profile_get_string(TEXT("config"), TEXT("hotkey_paste"), TEXT("Ctrl+V"),
 		option.config_hotkey_paste, sizeof(option.config_hotkey_paste) / sizeof(TCHAR), ini_path);
+	profile_get_string(TEXT("config"), TEXT("hotkey_pastenext"), TEXT("Ctrl+B"),
+		option.config_hotkey_pastenext, sizeof(option.config_hotkey_pastenext) / sizeof(TCHAR), ini_path);
 	option.config_paste_interval = profile_get_int(TEXT("config"), TEXT("paste_interval"), 200, ini_path);
 	option.config_exclude_audio = profile_get_int(TEXT("config"), TEXT("exclude_audio"), 1, ini_path);
 	option.config_exclude_image = profile_get_int(TEXT("config"), TEXT("exclude_image"), 0, ini_path);
@@ -875,6 +877,7 @@ BOOL ini_put_option(void)
 	profile_write_string(TEXT("config"), TEXT("hotkey_pasteplus"), option.config_hotkey_pasteplus, ini_path);
 	profile_write_string(TEXT("config"), TEXT("hotkey_favorites"), option.config_hotkey_favorites, ini_path);
 	profile_write_string(TEXT("config"), TEXT("hotkey_paste"), option.config_hotkey_paste, ini_path);
+	profile_write_string(TEXT("config"), TEXT("hotkey_pastenext"), option.config_hotkey_pastenext, ini_path);
 	profile_write_int(TEXT("config"), TEXT("paste_interval"), option.config_paste_interval, ini_path);
 	profile_write_int(TEXT("config"), TEXT("exclude_audio"), option.config_exclude_audio, ini_path);
 	profile_write_int(TEXT("config"), TEXT("exclude_image"), option.config_exclude_image, ini_path);

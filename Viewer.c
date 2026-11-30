@@ -2470,15 +2470,15 @@ static int settings_block_history(HWND panel, int dpi, int offset, int x, int y,
 static int settings_block_hotkeys(HWND panel, int dpi, int offset, int x, int y, int w)
 {
 	int index;
-	settings_place(panel, dpi, offset, 6002, x, y, w, 184);
-	for (index = 0; index < 4; index++) {
+	settings_place(panel, dpi, offset, 6002, x, y, w, 212);
+	for (index = 0; index < 5; index++) {
 		settings_place(panel, dpi, offset, 6400 + index, x + 12, y + 26 + index * 28, 112, 24);
 		settings_place(panel, dpi, offset, 5400 + index, x + 132, y + 24 + index * 28, w - 144, 24);
 	}
-	settings_place(panel, dpi, offset, 6430, x + 12, y + 140, w - 128, 24);
-	settings_place(panel, dpi, offset, 5430, x + w - 108, y + 138, 68, 24);
-	settings_place(panel, dpi, offset, 6431, x + w - 36, y + 141, 24, 24);
-	return 184;
+	settings_place(panel, dpi, offset, 6430, x + 12, y + 168, w - 128, 24);
+	settings_place(panel, dpi, offset, 5430, x + w - 108, y + 166, 68, 24);
+	settings_place(panel, dpi, offset, 6431, x + w - 36, y + 169, 24, 24);
+	return 212;
 }
 
 static int settings_block_exclude(HWND panel, int dpi, int offset, int x, int y, int w)
@@ -2753,9 +2753,9 @@ static void viewer_create_settings(const HWND hWnd)
 			top += 34;
 		}
 		if (field == 8) {
-			const TCHAR *hotkey_names[] = { TEXT("ClipManager"), TEXT("FavoriteClips"), TEXT("Paste"), TEXT("PastePlus") };
+			const TCHAR *hotkey_names[] = { TEXT("ClipManager"), TEXT("FavoriteClips"), TEXT("Paste"), TEXT("PasteNext"), TEXT("PastePlus") };
 			const TCHAR *hotkeys[] = { option.config_hotkey_clipmanager, option.config_hotkey_favorites,
-				option.config_hotkey_paste, option.config_hotkey_pasteplus };
+				option.config_hotkey_paste, option.config_hotkey_pastenext, option.config_hotkey_pasteplus };
 			int key;
 			viewer_setting_control(panel, TEXT("STATIC"), TEXT("History 중복 저장 검사 정책"), 0, 6450, 0, 0, 1, 1);
 			viewer_setting_control(panel, TEXT("BUTTON"), TEXT("검사 안 함 (중복 저장 허용)"), BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
@@ -2767,7 +2767,7 @@ static void viewer_create_settings(const HWND hWnd)
 			CheckRadioButton(panel, 5410, 5412, option.config_duplicate_policy == 0 ? 5410 : option.config_duplicate_policy == 1 ? 5412 : 5411);
 			top += 80;
 			top += 36;
-			for (key = 0; key < 4; key++) {
+			for (key = 0; key < 5; key++) {
 				HWND edit;
 				viewer_setting_control(panel, TEXT("STATIC"), hotkey_names[key], 0, 6400 + key, 16, top + 3, 124, 24);
 				edit = viewer_setting_control(panel, TEXT("EDIT"), hotkeys[key], ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP,
@@ -2843,15 +2843,16 @@ static BOOL viewer_save_settings(const HWND hWnd)
 	}
 	{
 		TCHAR *keys[] = { candidate.config_hotkey_clipmanager, candidate.config_hotkey_favorites,
-			candidate.config_hotkey_paste, candidate.config_hotkey_pasteplus };
-		CM_HOTKEY parsed[4];
+			candidate.config_hotkey_paste, candidate.config_hotkey_pastenext, candidate.config_hotkey_pasteplus };
+		CM_HOTKEY parsed[5];
 		int key, other;
 		DATA_INFO *favorite;
 		int count = 0;
 		ZeroMemory(parsed, sizeof(parsed));
-		for (key = 0; key < 4; key++) {
+		for (key = 0; key < 5; key++) {
 			GetDlgItemText(panel, 5400 + key, keys[key], 64);
-			if (key == 3 && !*keys[key]) continue;
+			/* PasteNext and PastePlus are disabled when their hotkey is cleared. */
+			if (key >= 3 && !*keys[key]) continue;
 			if (!cm_hotkey_parse(keys[key], &parsed[key])) {
 				SetDlgItemText(panel, ID_CLIPMASTER_STATUS, TEXT("Enter a modifier and a key for each hotkey."));
 				return FALSE;
@@ -3727,10 +3728,19 @@ static LRESULT CALLBACK viewer_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 				FocusWnd = GetFocus();
 			}
 			if (option.config_hide_tray_on_switch != 0 && lParam != 0) {
-				DWORD process = 0;
-				GetWindowThreadProcessId((HWND)lParam, &process);
-				if (process != GetCurrentProcessId()) ShowWindow(hWnd, SW_HIDE);
+				// _SetForegroundWindow attaches to the foreground thread while showing the viewer, which
+				// briefly deactivates it in favour of that window; decide after the show sequence ends.
+				PostMessage(hWnd, WM_VIEWER_HIDE_ON_SWITCH, 0, 0);
 			}
+		}
+		break;
+
+	case WM_VIEWER_HIDE_ON_SWITCH:
+		if (option.config_hide_tray_on_switch != 0 && IsWindowVisible(hWnd)) {
+			HWND foreground = GetForegroundWindow();
+			DWORD process = 0;
+			if (foreground != NULL) GetWindowThreadProcessId(foreground, &process);
+			if (process != 0 && process != GetCurrentProcessId()) ShowWindow(hWnd, SW_HIDE);
 		}
 		break;
 
