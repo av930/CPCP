@@ -3970,7 +3970,8 @@ static LRESULT CALLBACK viewer_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 				break;
 			}
 			if (msg == WM_TILE_FAVORITE) {
-				int choice = cliphandler_show(hInst, hWnd);
+				DATA_INFO *updated = NULL;
+				int choice = cliphandler_show(hInst, hWnd, (DATA_INFO *)lParam, &updated);
 				if (choice == CLIP_HANDLER_FAVORITE) {
 					DATA_INFO *favorite;
 					int count = 0;
@@ -3992,6 +3993,15 @@ static LRESULT CALLBACK viewer_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 					viewer_clip_remove(hWnd, (DATA_INFO *)lParam);
 				} else if (choice == CLIP_HANDLER_SAVE) {
 					viewer_clip_save_file(hWnd, (DATA_INFO *)lParam);
+				} else if (choice == CLIP_HANDLER_UPDATE) {
+					/* The edited clip becomes the newest history entry; the original stays as it is. */
+					if (updated == NULL || !history_add(&history_data.child, updated, FALSE)) {
+						data_free(updated);
+						MessageBox(hWnd, TEXT("Could not save the updated clip."), ERROR_TITLE, MB_OK | MB_ICONERROR);
+					} else {
+						if (option.history_save == 1 && option.history_always_save == 1) SendMessage(hWnd, WM_HISTORY_SAVE, 0, 0);
+						SendMessage(hWnd, WM_HISTORY_CHANGED, 0, 0);
+					}
 				}
 			} else viewer_paste_clip(hWnd, (DATA_INFO *)lParam, FALSE);
 		}

@@ -170,16 +170,13 @@ int save_png_encoded(const BYTE *data, DWORD size, LPCWSTR lpszFilename)
 }
 
 /*
- * save_png_dib - パックDIB (CF_DIB / CF_DIBV5) をPNGで保存 (失敗時は 0)
+ * dib_pixel_offset - パックDIBを検証し、画素データの位置を返す (使用できないDIBは 0)
  */
-int save_png_dib(const BYTE *dib, DWORD size, LPCWSTR lpszFilename)
+static ULONGLONG dib_pixel_offset(const BYTE *dib, DWORD size)
 {
 	const BITMAPINFOHEADER *header = (const BITMAPINFOHEADER *)dib;
 	ULONGLONG image_bytes, offset;
 	DWORD colors;
-	HDC context;
-	HBITMAP bitmap;
-	int result;
 	if (size < sizeof(BITMAPINFOHEADER) || header->biSize < sizeof(BITMAPINFOHEADER) || header->biSize > size ||
 		header->biWidth <= 0 || header->biHeight == 0 || header->biHeight == LONG_MIN || header->biPlanes != 1 ||
 		(header->biCompression != BI_RGB && header->biCompression != BI_BITFIELDS)) {
@@ -195,12 +192,110 @@ int save_png_dib(const BYTE *dib, DWORD size, LPCWSTR lpszFilename)
 	/* A DIBV5 that Windows synthesizes from a DIB keeps the 12 byte color masks after the header: the pixels end the data. */
 	if (header->biCompression == BI_BITFIELDS && size - image_bytes > offset && size - image_bytes <= offset + 12)
 		offset = size - image_bytes;
+	return offset;
+}
+
+/*
+ * save_png_dib - パックDIB (CF_DIB / CF_DIBV5) をPNGで保存 (失敗時は 0)
+ */
+int save_png_dib(const BYTE *dib, DWORD size, LPCWSTR lpszFilename)
+{
+	ULONGLONG offset = dib_pixel_offset(dib, size);
+	HDC context;
+	HBITMAP bitmap;
+	int result;
+	if (offset == 0) return 0;
 	context = GetDC(NULL);
-	bitmap = CreateDIBitmap(context, header, CBM_INIT, dib + offset, (const BITMAPINFO *)dib, DIB_RGB_COLORS);
+	bitmap = CreateDIBitmap(context, (const BITMAPINFOHEADER *)dib, CBM_INIT, dib + offset, (const BITMAPINFO *)dib, DIB_RGB_COLORS);
 	ReleaseDC(NULL, context);
 	if (bitmap == NULL) return 0;
 	result = save_png_hbitmap(bitmap, lpszFilename);
 	DeleteObject(bitmap);
+	return result;
+}
+
+/*
+ * image_create_section - 32bit 上から下の DIB セクションを作成 (画素は 0 で初期化される)
+ */
+HBITMAP image_create_section(int width, int height, void **bits)
+{
+	BITMAPINFO info;
+	ZeroMemory(&info, sizeof(info));
+	info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+	info.bmiHeader.biWidth = width;
+	info.bmiHeader.biHeight = -height;
+	info.bmiHeader.biPlanes = 1;
+	info.bmiHeader.biBitCount = 32;
+	info.bmiHeader.biCompression = BI_RGB;
+	return CreateDIBSection(NULL, &info, DIB_RGB_COLORS, bits, NULL, 0);
+}
+
+/*
+ * image_encoded_to_section - エンコード済み画像 (PNG/JPEG/GIF/TIFF など) を実寸の DIB セクションに変換 (失敗時は NULL)
+ */
+HBITMAP image_encoded_to_section(const BYTE *data, DWORD size)
+{
+	HBITMAP result = NULL;
+	HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, size);
+	void *buffer = memory ? GlobalLock(memory) : NULL;
+	IStream *stream = NULL;
+	ULONG_PTR local_token;
+	if (buffer == NULL) { if (memory) GlobalFree(memory); return NULL; }
+	CopyMemory(buffer, data, size);
+	GlobalUnlock(memory);
+	if (FAILED(CreateStreamOnHGlobal(memory, TRUE, &stream))) { GlobalFree(memory); return NULL; }
+	if (gdip_start(&local_token)) {
+		Gdiplus::Bitmap *image = Gdiplus::Bitmap::FromStream(stream, FALSE);
+		if (image && image->GetLastStatus() == Ok && image->GetWidth() && image->GetHeight() &&
+			(ULONGLONG)image->GetWidth() * image->GetHeight() <= 67108864) {
+			int width = (int)image->GetWidth(), height = (int)image->GetHeight();
+			void *bits = NULL;
+			result = image_create_section(width, height, &bits);
+			if (result) {
+				Gdiplus::Bitmap target(width, height, width * 4, PixelFormat32bppRGB, (BYTE *)bits);
+				Gdiplus::Graphics drawing(&target);
+				drawing.Clear(Gdiplus::Color::White);
+				if (drawing.DrawImage(image, Gdiplus::Rect(0, 0, width, height)) != Ok) {
+					DeleteObject(result);
+					result = NULL;
+				}
+			}
+		}
+		delete image;
+		if (local_token) GdiplusShutdown(local_token);
+	}
+	stream->Release();
+	return result;
+}
+
+/*
+ * image_dib_to_section - パックDIB (CF_DIB / CF_DIBV5) を実寸の DIB セクションに変換 (失敗時は NULL)
+ */
+HBITMAP image_dib_to_section(const BYTE *dib, DWORD size)
+{
+	const BITMAPINFOHEADER *header = (const BITMAPINFOHEADER *)dib;
+	ULONGLONG offset = dib_pixel_offset(dib, size);
+	int width, height, lines;
+	void *bits = NULL;
+	HBITMAP result;
+	HDC memory;
+	HGDIOBJ old;
+	if (offset == 0) return NULL;
+	width = header->biWidth;
+	height = header->biHeight < 0 ? -header->biHeight : header->biHeight;
+	if ((ULONGLONG)width * height > 67108864) return NULL;
+	result = image_create_section(width, height, &bits);
+	if (result == NULL) return NULL;
+	memory = CreateCompatibleDC(NULL);
+	old = SelectObject(memory, result);
+	lines = StretchDIBits(memory, 0, 0, width, height, 0, 0, width, height, dib + offset,
+		(const BITMAPINFO *)dib, DIB_RGB_COLORS, SRCCOPY);
+	SelectObject(memory, old);
+	DeleteDC(memory);
+	if (lines == 0 || lines == GDI_ERROR) {
+		DeleteObject(result);
+		return NULL;
+	}
 	return result;
 }
 

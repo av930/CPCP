@@ -35,6 +35,9 @@ extern "C" {
 	int save_png_hbitmap(HBITMAP hBmp, LPCWSTR lpszFilename);
 	int save_png_encoded(const BYTE *data, DWORD size, LPCWSTR lpszFilename);
 	int save_png_dib(const BYTE *dib, DWORD size, LPCWSTR lpszFilename);
+	HBITMAP image_create_section(int width, int height, void **bits);
+	HBITMAP image_encoded_to_section(const BYTE *data, DWORD size);
+	HBITMAP image_dib_to_section(const BYTE *dib, DWORD size);
 
 	HBITMAP image_to_bitmap(HDC hdc, LPCWSTR lpszFilename);
 	HBITMAP image_bytes_to_bitmap(const BYTE *data, DWORD size, int *width, int *height);
