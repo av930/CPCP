@@ -5,7 +5,7 @@ Builds, tests, packages, and publishes a ClipMaster Windows x64 release.
 
 .DESCRIPTION
 Creates a date-based GitHub release for av930/CLCLnew from the clean, pushed
-main branch. The release ZIP contains only the six files used by the public
+main branch. The release ZIP contains only the eight files used by the public
 x64 package.
 
 .NOTES
@@ -173,9 +173,9 @@ try {
 	New-Item -Path $temporaryDirectory -ItemType Directory -Force | Out-Null
 	$stageDirectory = Join-Path $temporaryDirectory 'package'
 	New-Item -Path $stageDirectory -ItemType Directory -Force | Out-Null
-	$packageNames = @('CPCP.exe', 'CPCPHook.dll', 'CPCPSet.exe', 'cpcp_app.ini', 'LICENSE', 'read.md')
+	$packageNames = @('CPCP.exe', 'CPCPHook.dll', 'CPCPSet.exe', 'cpcp_app.ini', 'extract_text.ps1', 'remove_enter.ps1', 'LICENSE', 'read.md')
 	foreach ($name in $packageNames) {
-		$sourceDirectory = if ($name -in $binaryNames) { $buildDirectory } else { $root }
+		$sourceDirectory = if ($name -in $binaryNames) { $buildDirectory } elseif ($name -in @('extract_text.ps1', 'remove_enter.ps1')) { Join-Path $root 'Installer' } else { $root }
 		$sourcePath = Join-Path $sourceDirectory $name
 		if (-not (Test-Path -LiteralPath $sourcePath)) {
 			throw "Release package file is missing: $sourcePath"
@@ -191,7 +191,7 @@ try {
 		$actualNames = @($zip.Entries | ForEach-Object { $_.FullName } | Sort-Object)
 		$expectedNames = @($packageNames | Sort-Object)
 		if (($actualNames -join '|') -ne ($expectedNames -join '|')) {
-			throw 'The release ZIP contents do not match the expected six files.'
+			throw 'The release ZIP contents do not match the expected eight files.'
 		}
 	} finally {
 		$zip.Dispose()
@@ -220,7 +220,7 @@ The automatic Source code downloads are not executable packages. No x86 binary i
 
 ## Included files
 
-CPCP.exe, CPCPHook.dll, CPCPSet.exe, default cpcp_app.ini, LICENSE, read.md. No user settings, clipboard history, or debug files are included.
+CPCP.exe, CPCPHook.dll, CPCPSet.exe, default cpcp_app.ini, extract_text.ps1, remove_enter.ps1, LICENSE, read.md. No user settings, clipboard history, or debug files are included.
 
 ## Verification
 

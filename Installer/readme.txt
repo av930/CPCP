@@ -83,6 +83,7 @@ prepare.ps1 が以下のファイルを収集して ZIP にまとめ、インス
   readme_uk.txt
   readme_zh.txt
   LICENSE.txt     リポジトリの LICENSE から収集
+  extract_text.ps1 / remove_enter.ps1  Installer フォルダから収集 (PastePlus の PH1 / PH2 が使用)
 
 cpcp_app.ini は収集しません。ファイルが無い場合は portable=0 として動作するため、
 更新時に利用者の設定を上書きしないようにしています。

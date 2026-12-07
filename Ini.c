@@ -237,6 +237,7 @@ BOOL ini_get_option(TCHAR *err_str)
 		TCHAR section[32];
 		wsprintf(section, TEXT("paste_handler_%d"), i + 1);
 		profile_get_string(section, TEXT("formats"), TEXT(""), option.config_handlers[i].formats, 128, ini_path);
+		profile_get_string(section, TEXT("type"), TEXT(""), option.config_handlers[i].type, 16, ini_path);
 		profile_get_string(section, TEXT("pattern"), TEXT(""), option.config_handlers[i].pattern, 256, ini_path);
 		profile_get_string(section, TEXT("script"), TEXT(""), option.config_handlers[i].script, 2048, ini_path);
 	}
@@ -898,6 +899,7 @@ BOOL ini_put_option(void)
 		TCHAR section[32];
 		wsprintf(section, TEXT("paste_handler_%d"), i + 1);
 		profile_write_string(section, TEXT("formats"), option.config_handlers[i].formats, ini_path);
+		profile_write_string(section, TEXT("type"), option.config_handlers[i].type, ini_path);
 		profile_write_string(section, TEXT("pattern"), option.config_handlers[i].pattern, ini_path);
 		profile_write_string(section, TEXT("script"), option.config_handlers[i].script, ini_path);
 	}

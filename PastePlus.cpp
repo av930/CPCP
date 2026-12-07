@@ -13,13 +13,6 @@
 #include <vector>
 #include <new>
 #include <wrl/client.h>
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Graphics.Imaging.h>
-#include <winrt/Windows.Globalization.h>
-#include <winrt/Windows.Media.Ocr.h>
-#include <winrt/Windows.Security.Cryptography.h>
-#include <winrt/Windows.Storage.Streams.h>
-#include <winrt/base.h>
 extern "C" {
 #include "General.h"
 #include "Memory.h"
@@ -34,7 +27,6 @@ extern OPTION_INFO option;
 #include "PastePlus.h"
 #pragma comment(lib, "Crypt32.lib")
 #pragma comment(lib, "delayimp.lib")
-#pragma comment(lib, "windowsapp.lib")
 #pragma comment(lib, "windowscodecs.lib")
 
 struct FormatTile {
@@ -49,34 +41,42 @@ struct FormatTile {
 
 struct PastePane {
     DATA_INFO *snapshot = nullptr;
-    std::vector<DATA_INFO *> image_clips;   /* clips holding an image, newest first; valid until the next refresh */
-    size_t next_image = 0;                  /* index in image_clips read by the next "Extract text" */
-    FILETIME ocr_clip_time = {};
-    size_t ocr_clip_number = 0;
+    DATA_INFO *history = nullptr;           /* newest clip of the history; valid until the next refresh */
+    FILETIME clip_cursor[16] = {};          /* per PH button: the clip it handed to its script last */
+    bool clip_used[16] = {};                /* per PH button: clip_cursor is valid (reset when the viewer hides) */
     HWND extracted = nullptr;               /* shows the extracted text */
     std::vector<FormatTile> tiles;
     HWND information = nullptr;
     HWND status = nullptr;
-    HWND extract_text = nullptr;
+    HWND result_label = nullptr;            /* "result" caption left of the extracted text box */
     int offset = 0;
     int height = 0;
     bool layout = false;
-    bool ocr_running = false;
+    bool handler_running = false;           /* a PH script is running; its result arrives as WM_PASTEPLUS_HANDLER_DONE */
+    std::wstring latest_text;               /* plain text of the newest text clip at the last refresh */
+    std::wstring handler_message;           /* status shown for the last finished PH script */
+    ULONGLONG follow_until = 0;             /* until this tick count a refresh keeps the script result and shows the new text clip */
     int handler_count = 3;                  /* visible rows of the paste handler editor */
     HWND handler_title = nullptr;
+    HWND info_title = nullptr;              /* "Current Clip Info" heading above the captured clip information */
     HWND handler_header[3] = {};
-    HWND handler_label[16] = {};
-    HWND handler_edit[48] = {};             /* row * 3 + column: target, condition, action */
-    HWND handler_add = nullptr;
-    HWND handler_remove = nullptr;
-    HWND handler_save = nullptr;
-    HWND handler_status = nullptr;
+    HWND handler_type[16] = {};             /* clip type dropdowns: only clips of this type are handed to the script */
+    HWND handler_run[16] = {};              /* PH1..PH16 buttons that start the registered script */
+    HWND handler_edit[32] = {};             /* row * 2 + column: tool, CMD/PowerShell handler */
+    HWND handler_delete[16] = {};           /* x buttons that remove their row */
+    HWND handler_add = nullptr;             /* + button that appends a row */
+    HWND handler_call = nullptr;            /* label with the call PH1 makes: script path and every parameter */
+    HWND handler_folder[16] = {};           /* icon buttons that open the folder of the registered path */
+    bool handler_folder_ok[16] = {};        /* the path of the row exists, so its folder button is shown */
 };
 
-struct OcrCompletion {
-    std::wstring text;
-    std::wstring error;
-};
+/* The status box always starts with "status: "; `text` is the message that follows. */
+static void pane_set_status(PastePane *pane, const wchar_t *text)
+{
+    std::wstring line = L"status: ";
+    line += text;
+    SetWindowText(pane->status, line.c_str());
+}
 
 struct SymbolButton {
     HWND window;
@@ -105,7 +105,8 @@ struct CharacterMapFontSearch {
 };
 
 static bool format_is_ocr_image(DATA_INFO *format);
-static void extract_text_worker(HWND window, DATA_INFO *image);
+static bool image_to_pixels(DATA_INFO *format, std::vector<BYTE> &pixels, UINT &width, UINT &height);
+static bool write_png(const wchar_t *path, DATA_INFO *image);
 static HBITMAP create_image_preview(DATA_INFO *format, UINT max_width, UINT max_height);
 
 static int pane_scale(HWND window, int value) { return MulDiv(value, GetDpiForWindow(window), 96); }
@@ -347,6 +348,253 @@ static std::wstring quote_ps(const wchar_t *text)
     return result + L"'";
 }
 
+static std::wstring encode_powershell(const std::wstring &command)
+{
+    DWORD length = 0;
+    CryptBinaryToString(reinterpret_cast<const BYTE *>(command.data()), static_cast<DWORD>(command.size() * sizeof(wchar_t)),
+        CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &length);
+    std::wstring encoded(length, L'\0');
+    CryptBinaryToString(reinterpret_cast<const BYTE *>(command.data()), static_cast<DWORD>(command.size() * sizeof(wchar_t)),
+        CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, &encoded[0], &length);
+    encoded.resize(wcslen(encoded.c_str()));
+    return encoded;
+}
+
+struct HandlerRun {
+    int row = 0, number = 0, count = 0;
+    FILETIME clip_time = {};
+    std::wstring target, executable, command, directory, log, error, type;
+    std::wstring clip_dir, clip_text;       /* the clip is handed to the script as files in clip_dir */
+    bool has_text = false;
+    DATA_INFO *image = nullptr;
+    DWORD exit_code = 0;
+    bool started = false, timed_out = false;
+    HandlerRun() = default;
+    HandlerRun(const HandlerRun &) = delete;
+    HandlerRun &operator=(const HandlerRun &) = delete;
+    ~HandlerRun() { data_free(image); }
+};
+
+/* Splits a registered handler into its file path and the arguments typed after it. */
+static void handler_split(const wchar_t *script, std::wstring &text, std::wstring &path, std::wstring &arguments)
+{
+    text = script;
+    while (!text.empty() && iswspace(text.back())) text.pop_back();
+    while (!text.empty() && iswspace(text.front())) text.erase(text.begin());
+    DWORD attributes = GetFileAttributes(text.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY)) path = text;
+    else if (!text.empty() && text[0] == L'"') {
+        size_t close = text.find(L'"', 1);
+        path = text.substr(1, close == std::wstring::npos ? close : close - 1);
+        if (close != std::wstring::npos) arguments = text.substr(close + 1);
+    } else {
+        size_t split = text.find_first_of(L" \t");
+        path = text.substr(0, split);
+        if (split != std::wstring::npos) arguments = text.substr(split);
+    }
+}
+
+/* Prepares a registered .bat/.cmd/.ps1 file (optionally with arguments); any other text is an inline
+   Windows PowerShell command. `target` is the file path (or the inline text) shown to the user. */
+static bool handler_prepare(const wchar_t *script, HandlerRun &run)
+{
+    std::wstring text, path, arguments;
+    handler_split(script, text, path, arguments);
+    const wchar_t *extension = PathFindExtension(path.c_str());
+    bool batch = !_wcsicmp(extension, L".bat") || !_wcsicmp(extension, L".cmd");
+    bool program = !_wcsicmp(extension, L".exe");
+    bool file = batch || program || !_wcsicmp(extension, L".ps1");
+    bool exists = PathFileExists(path.c_str()) != FALSE;
+    wchar_t found[MAX_PATH];
+    if (program && !exists && !StrPBrk(path.c_str(), L"\\/:") &&
+        SearchPath(nullptr, path.c_str(), nullptr, ARRAYSIZE(found), found, nullptr)) {
+        path = found;   /* a bare program name is looked up on PATH */
+        exists = true;
+    }
+    if (file && !exists && (program || StrPBrk(path.c_str(), L"\\/:"))) {
+        run.error = (program ? L"\uC2E4\uD589 \uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: " :
+            L"\uC2A4\uD06C\uB9BD\uD2B8 \uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ") + path;
+        return false;
+    }
+    std::wstring clip_arguments;   /* the clip handed to a script file: <folder> <type> <number>; number is 0 for the first clip */
+    if (file && !run.clip_dir.empty())
+        clip_arguments = L" \"" + run.clip_dir + L"\" " + run.type + L" " + std::to_wstring(run.number - 1);
+    wchar_t system[MAX_PATH];
+    GetSystemDirectory(system, ARRAYSIZE(system));
+    if (batch) {
+        run.executable = std::wstring(system) + L"\\cmd.exe";
+        run.command = L"\"" + run.executable + L"\" /d /c \"\"" + path + L"\"" + arguments + clip_arguments + L"\"";
+    } else if (program) {
+        run.executable = path;
+        run.command = L"\"" + path + L"\"" + arguments + clip_arguments;
+    } else {
+        run.executable = std::wstring(system) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+        run.command = L"\"" + run.executable + L"\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass ";
+        if (file) run.command += L"-File \"" + path + L"\"" + arguments + clip_arguments;
+        else run.command += L"-EncodedCommand " + encode_powershell(text);
+    }
+    if (file && exists) {
+        wchar_t directory[MAX_PATH];
+        lstrcpyn(directory, path.c_str(), ARRAYSIZE(directory));
+        PathRemoveFileSpec(directory);
+        run.directory = directory;
+    }
+    run.target = file ? path : text;
+    return true;
+}
+
+/* The call a PH button makes for `script`, as shown in the label: the script path (without the viewer's own folder),
+   the arguments typed after it, then the three parameters the viewer appends. Inline PowerShell gets none. */
+static std::wstring handler_call_text(const wchar_t *script)
+{
+    std::wstring text, path, arguments;
+    handler_split(script, text, path, arguments);
+    if (path.empty()) return L"";
+    const wchar_t *extension = PathFindExtension(path.c_str());
+    if (_wcsicmp(extension, L".bat") && _wcsicmp(extension, L".cmd") && _wcsicmp(extension, L".ps1") && _wcsicmp(extension, L".exe"))
+        return L"inline PowerShell (no parameters)";
+    wchar_t folder[MAX_PATH];
+    GetModuleFileName(nullptr, folder, ARRAYSIZE(folder));
+    PathRemoveFileSpec(folder);
+    size_t length = lstrlen(folder);
+    if (length && path.size() > length && path[length] == L'\\' && !_wcsnicmp(path.c_str(), folder, length)) path.erase(0, length + 1);
+    return path + arguments + L" clip type number";
+}
+
+/* Shows the call PH1 makes (its script is editable, so this follows the text box). */
+static void pane_update_call(PastePane *pane)
+{
+    if (!pane->handler_call) return;
+    wchar_t script[2048];
+    GetWindowText(pane->handler_edit[1], script, ARRAYSIZE(script));
+    std::wstring call = handler_call_text(script);
+    std::wstring text = call.empty() ? L"" : L"usage: " + call;
+    if (!call.empty() && call.compare(0, 6, L"inline"))
+        text += L"\r\nclip = folder(text.txt/ image.png),  type= Text| Image| Audio| HTML| File| Device| All,  from newest clip number=0,1,2,...";
+    SetWindowText(pane->handler_call, text.c_str());
+}
+
+/* Whether the PH script of `row` is an existing path; only then its folder button is shown. */
+static void pane_update_folder(PastePane *pane, int row)
+{
+    if (!pane->handler_folder[row]) return;
+    wchar_t script[2048];
+    GetWindowText(pane->handler_edit[row * 2 + 1], script, ARRAYSIZE(script));
+    std::wstring text, path, arguments;
+    handler_split(script, text, path, arguments);
+    pane->handler_folder_ok[row] = !path.empty() && PathFileExists(path.c_str());
+    ShowWindow(pane->handler_folder[row], row < pane->handler_count && pane->handler_folder_ok[row] ? SW_SHOW : SW_HIDE);
+}
+
+/* Opens the folder of the PH script of `row` in Explorer. */
+static void pane_open_folder(PastePane *pane, int row)
+{
+    wchar_t script[2048];
+    GetWindowText(pane->handler_edit[row * 2 + 1], script, ARRAYSIZE(script));
+    std::wstring text, path, arguments;
+    handler_split(script, text, path, arguments);
+    if (path.empty() || !PathFileExists(path.c_str())) return;
+    wchar_t folder[MAX_PATH];
+    lstrcpyn(folder, path.c_str(), ARRAYSIZE(folder));
+    if (!PathIsDirectory(folder)) PathRemoveFileSpec(folder);
+    ShellExecute(nullptr, L"open", folder, nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+/* Script output is UTF-8/UTF-16 when it says so, otherwise the console (OEM) code page. */
+static std::wstring decode_log(const std::string &bytes)
+{
+    const BYTE *data = reinterpret_cast<const BYTE *>(bytes.data());
+    DWORD size = static_cast<DWORD>(bytes.size());
+    std::wstring text;
+    if (size >= 2 && data[0] == 0xFF && data[1] == 0xFE) text.assign(reinterpret_cast<const wchar_t *>(data + 2), (size - 2) / 2);
+    else {
+        if (size >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) { data += 3; size -= 3; }
+        if (size && !decode_multibyte(data, size, CP_UTF8, MB_ERR_INVALID_CHARS, text)) decode_multibyte(data, size, CP_OEMCP, 0, text);
+    }
+    return text;
+}
+
+static bool write_text_file(const std::wstring &path, const std::wstring &text)
+{
+    int length = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    std::string utf8(length, '\0');
+    if (length) WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), &utf8[0], length, nullptr, nullptr);
+    HANDLE file = CreateFile(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool saved = !length || (WriteFile(file, utf8.data(), length, &written, nullptr) && written == static_cast<DWORD>(length));
+    CloseHandle(file);
+    return saved;
+}
+
+/* Runs a prepared handler hidden, waits up to 30 seconds, and posts its exit code and output to the pane.
+   The clip it works on is handed over as files in run->clip_dir (text.txt, image.png), removed afterwards. */
+static void handler_worker(HWND window, HandlerRun *run)
+{
+    HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::wstring text_path = run->clip_dir + L"\\text.txt", image_path = run->clip_dir + L"\\image.png";
+    if (!run->clip_dir.empty()) {
+        wchar_t parent[MAX_PATH];
+        lstrcpyn(parent, run->clip_dir.c_str(), ARRAYSIZE(parent));
+        PathRemoveFileSpec(parent);
+        CreateDirectory(parent, nullptr);
+        CreateDirectory(run->clip_dir.c_str(), nullptr);
+        if (run->has_text) write_text_file(text_path, run->clip_text);
+        if (run->image) write_png(image_path.c_str(), run->image);
+    }
+    data_free(run->image);
+    run->image = nullptr;
+    SECURITY_ATTRIBUTES security = { sizeof(security), nullptr, TRUE };
+    wchar_t temporary[MAX_PATH], log_path[MAX_PATH];
+    HANDLE log = INVALID_HANDLE_VALUE;
+    GetTempPath(ARRAYSIZE(temporary), temporary);
+    if (GetTempFileName(temporary, L"cmh", 0, log_path))
+        log = CreateFile(log_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, &security,
+            OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    HANDLE input = CreateFile(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFO startup = { sizeof(startup) };
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    if (log != INVALID_HANDLE_VALUE && input != INVALID_HANDLE_VALUE) {
+        startup.dwFlags |= STARTF_USESTDHANDLES;
+        startup.hStdInput = input;
+        startup.hStdOutput = log;
+        startup.hStdError = log;
+    }
+    PROCESS_INFORMATION process = {};
+    if (CreateProcess(run->executable.c_str(), &run->command[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+        run->directory.empty() ? nullptr : run->directory.c_str(), &startup, &process)) {
+        run->started = true;
+        if (WaitForSingleObject(process.hProcess, 30000) != WAIT_OBJECT_0) {
+            TerminateProcess(process.hProcess, 1);
+            WaitForSingleObject(process.hProcess, 5000);
+            run->timed_out = true;
+        }
+        GetExitCodeProcess(process.hProcess, &run->exit_code);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        LARGE_INTEGER size;
+        if (log != INVALID_HANDLE_VALUE && GetFileSizeEx(log, &size) && size.QuadPart > 0) {
+            std::string bytes(static_cast<size_t>(min(size.QuadPart, 65536LL)), '\0');
+            DWORD read = 0;
+            SetFilePointer(log, 0, nullptr, FILE_BEGIN);
+            if (ReadFile(log, &bytes[0], static_cast<DWORD>(bytes.size()), &read, nullptr)) {
+                bytes.resize(read);
+                run->log = decode_log(bytes);
+            }
+        }
+    } else run->error = L"handler\uB97C \uC2E4\uD589\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.";
+    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+    if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
+    if (!run->clip_dir.empty()) {
+        DeleteFile(text_path.c_str());
+        DeleteFile(image_path.c_str());
+        RemoveDirectory(run->clip_dir.c_str());
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    if (!PostMessage(window, WM_PASTEPLUS_HANDLER_DONE, 0, reinterpret_cast<LPARAM>(run))) delete run;
+}
+
 static bool powershell_transform(const wchar_t *pattern, const wchar_t *script, const std::wstring &input,
     std::wstring &output, std::wstring &error)
 {
@@ -374,13 +622,7 @@ static bool powershell_transform(const wchar_t *pattern, const wchar_t *script, 
                 L"[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$clip=[Console]::In.ReadToEnd();";
             if (*pattern) command += L"$rx=[regex]::new(" + quote_ps(pattern) + L",[Text.RegularExpressions.RegexOptions]::None,[timespan]::FromMilliseconds(250));if(!$rx.IsMatch($clip)){exit 2};";
             command += L"& { " + std::wstring(script) + L" } | ForEach-Object { [Console]::WriteLine([string]$_) };";
-            DWORD encoded_length = 0;
-            CryptBinaryToString(reinterpret_cast<const BYTE *>(command.data()), static_cast<DWORD>(command.size() * sizeof(wchar_t)),
-                CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &encoded_length);
-            std::wstring encoded(encoded_length, L'\0');
-            CryptBinaryToString(reinterpret_cast<const BYTE *>(command.data()), static_cast<DWORD>(command.size() * sizeof(wchar_t)),
-                CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, &encoded[0], &encoded_length);
-            encoded.resize(wcslen(encoded.c_str()));
+            std::wstring encoded = encode_powershell(command);
             GetSystemDirectory(executable, ARRAYSIZE(executable));
             std::wstring executable_path = std::wstring(executable) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
             std::wstring arguments = L"\"" + executable_path + L"\" -NoLogo -NoProfile -NonInteractive -EncodedCommand " + encoded;
@@ -462,8 +704,7 @@ static void pane_clear(PastePane *pane)
     pane->tiles.clear();
     data_free(pane->snapshot);
     pane->snapshot = nullptr;
-    pane->image_clips.clear();
-    pane->next_image = 0;
+    pane->history = nullptr;
 }
 
 static LRESULT CALLBACK format_tile_proc(HWND window, UINT message, WPARAM parameter, LPARAM data,
@@ -530,6 +771,34 @@ extern "C" void pasteplus_button_style(HWND button, int kind)
     SetWindowSubclass(button, button_hover_proc, 1, 0);
 }
 
+/* A section heading: its text followed by a dotted line to the right edge. */
+static void pane_draw_heading(const DRAWITEMSTRUCT *draw)
+{
+    COLORREF ink = dark_mode_get_color(COLOR_WINDOWTEXT), back = dark_mode_get_color(COLOR_WINDOW);
+    HBRUSH brush = CreateSolidBrush(back);
+    FillRect(draw->hDC, &draw->rcItem, brush);
+    DeleteObject(brush);
+    wchar_t caption[64];
+    int length = GetWindowText(draw->hwndItem, caption, ARRAYSIZE(caption));
+    HFONT font = reinterpret_cast<HFONT>(SendMessage(draw->hwndItem, WM_GETFONT, 0, 0));
+    int saved = SaveDC(draw->hDC);
+    SelectObject(draw->hDC, font ? font : GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(draw->hDC, TRANSPARENT);
+    SetTextColor(draw->hDC, ink);
+    RECT area = draw->rcItem;
+    DrawText(draw->hDC, caption, length, &area, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SIZE size = {};
+    GetTextExtentPoint32(draw->hDC, caption, length, &size);
+    int left = draw->rcItem.left + size.cx + pane_scale(draw->hwndItem, 8);
+    int middle = (draw->rcItem.top + draw->rcItem.bottom) / 2;
+    HPEN pen = CreatePen(PS_DOT, 1, color_mix(ink, back, 50));
+    SelectObject(draw->hDC, pen);
+    MoveToEx(draw->hDC, left, middle, nullptr);
+    LineTo(draw->hDC, draw->rcItem.right, middle);
+    RestoreDC(draw->hDC, saved);
+    DeleteObject(pen);
+}
+
 extern "C" BOOL pasteplus_button_draw(const DRAWITEMSTRUCT *draw)
 {
     if (!draw || draw->CtlType != ODT_BUTTON) return FALSE;
@@ -539,9 +808,28 @@ extern "C" BOOL pasteplus_button_draw(const DRAWITEMSTRUCT *draw)
     bool disabled = (draw->itemState & ODS_DISABLED) != 0;
     bool hover = GetProp(draw->hwndItem, BUTTON_HOVER_PROP) != nullptr;
     COLORREF surface = dark_mode_get_color(COLOR_BTNFACE), ink = dark_mode_get_color(COLOR_WINDOWTEXT);
+    if (kind == PASTEPLUS_BUTTON_FOLDER) {
+        /* the Explorer folder icon on a flat button background */
+        static HICON folder = nullptr;
+        if (!folder) {
+            SHSTOCKICONINFO info = { sizeof(info) };
+            if (SUCCEEDED(SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON, &info))) folder = info.hIcon;
+        }
+        RECT box = draw->rcItem;
+        HBRUSH background = CreateSolidBrush(pressed ? color_mix(surface, ink, 18) : hover ? color_mix(surface, ink, 10) : surface);
+        FillRect(draw->hDC, &box, background);
+        DeleteObject(background);
+        int side = min(box.right - box.left, box.bottom - box.top) - pane_scale(draw->hwndItem, 4);
+        if (folder && side > 0)
+            DrawIconEx(draw->hDC, box.left + (box.right - box.left - side) / 2, box.top + (box.bottom - box.top - side) / 2,
+                folder, side, side, 0, nullptr, DI_NORMAL);
+        return TRUE;
+    }
     COLORREF fill, border, text;
     if (kind == PASTEPLUS_BUTTON_PRIMARY) { fill = RGB(36, 112, 196); border = RGB(22, 79, 151); text = RGB(255, 255, 255); }
     else if (kind == PASTEPLUS_BUTTON_DANGER) { fill = RGB(200, 62, 62); border = RGB(150, 40, 40); text = RGB(255, 255, 255); }
+    else if (kind == PASTEPLUS_BUTTON_ICON) { fill = RGB(64, 64, 64); border = RGB(24, 24, 24); text = RGB(255, 255, 255); }
+    else if (kind == PASTEPLUS_BUTTON_OLIVE) { fill = RGB(128, 128, 0); border = RGB(85, 85, 0); text = RGB(255, 255, 255); }
     else { fill = dark_mode_get_color(COLOR_WINDOW); border = color_mix(ink, surface, 60); text = ink; }
     bool colored = kind != PASTEPLUS_BUTTON_NORMAL;
     if (disabled) {
@@ -845,55 +1133,69 @@ static void pane_layout(HWND window, PastePane *pane)
     int width = max(1, min(size, client.right - margin * 2));
     int columns = max(1, (client.right - margin * 2 + gap) / (size + gap));
     int available = max(1, client.right - margin * 2);
-    int button_width = min(pane_scale(window, 148), available);
     int button_height = pane_scale(window, 36);
-    int status_top = margin + button_height + gap;
-    int information_top = status_top + pane_scale(window, 32) + gap;
+    int title_height = pane_scale(window, 24), row_height = pane_scale(window, 32);
+    int field_gap = pane_scale(window, 8), icon_size = pane_scale(window, 26), run_width = pane_scale(window, 96);
+    int run_left = margin + icon_size + field_gap;
+    int type_width = pane_scale(window, 110);
+    int type_left = run_left + run_width + field_gap;
+    int tool_left = type_left + type_width + field_gap;
+    int tool_width = max(1, min((available - pane_scale(window, 64)) / 2,
+        available - (tool_left - margin) - field_gap - pane_scale(window, 120)));
+    int script_left = tool_left + tool_width + field_gap;
+    int script_width = max(1, margin + available - script_left);
+    int script_edit_width = max(1, script_width - icon_size - field_gap);   /* the folder button sits after the path */
+    int heading_top = margin - pane->offset;
+    int call_top = heading_top + title_height + pane_scale(window, 4);
+    int call_height = pane_scale(window, 36);
+    int header_top = call_top + call_height + pane_scale(window, 6);
+    int rows_top = header_top + pane_scale(window, 28);
+    int add_top = rows_top + pane->handler_count * row_height;
+    pane_place(pane->handler_title, margin, heading_top, available, title_height);
+    pane_place(pane->handler_header[0], type_left, header_top, type_width, pane_scale(window, 24));
+    pane_place(pane->handler_header[1], tool_left, header_top, tool_width, pane_scale(window, 24));
+    pane_place(pane->handler_header[2], script_left, header_top, script_width, pane_scale(window, 24));
+    for (int row = 0; row < 16; row++) {
+        int top = rows_top + row * row_height;
+        int visible = row < pane->handler_count ? SW_SHOW : SW_HIDE;
+        pane_place(pane->handler_delete[row], margin, top, icon_size, icon_size);
+        pane_place(pane->handler_run[row], run_left, top, run_width, icon_size);
+        /* the height of a drop-down list box includes its list; the closed field keeps the height set here */
+        pane_place(pane->handler_type[row], type_left, top, type_width, pane_scale(window, 200));
+        SendMessage(pane->handler_type[row], CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), pane_scale(window, 20));
+        pane_place(pane->handler_edit[row * 2], tool_left, top, tool_width, icon_size);
+        pane_place(pane->handler_edit[row * 2 + 1], script_left, top, script_edit_width, icon_size);
+        ShowWindow(pane->handler_delete[row], visible);
+        ShowWindow(pane->handler_run[row], visible);
+        ShowWindow(pane->handler_type[row], visible);
+        ShowWindow(pane->handler_edit[row * 2], visible);
+        ShowWindow(pane->handler_edit[row * 2 + 1], visible);
+        pane_place(pane->handler_folder[row], script_left + script_edit_width + field_gap, top, icon_size, icon_size);
+        ShowWindow(pane->handler_folder[row], visible == SW_SHOW && pane->handler_folder_ok[row] ? SW_SHOW : SW_HIDE);
+    }
+    pane_place(pane->handler_add, margin, add_top, icon_size, icon_size);
+    EnableWindow(pane->handler_add, pane->handler_count < 16);
+    int result_height = button_height;
+    int status_top = add_top + result_height + gap;
+    int info_title_top = status_top + pane_scale(window, 48) + gap;
+    int information_top = info_title_top + title_height + pane_scale(window, 4);
     int tiles_top = information_top + pane_scale(window, 44) + gap;
-    pane_place(pane->extract_text, margin, margin, button_width, button_height);
-    pane_place(pane->extracted, margin + button_width + gap, margin, max(1, available - button_width - gap), button_height);
-    pane_place(pane->status, margin, status_top, available, pane_scale(window, 32));
+    pane_place(pane->result_label, run_left, add_top, type_left + type_width - run_left, result_height);
+    pane_place(pane->extracted, tool_left, add_top, max(1, margin + available - tool_left), result_height);
+    pane_place(pane->handler_call, margin, call_top, available, call_height);
+    pane_place(pane->status, margin, status_top, available, pane_scale(window, 48));
     pane_place(pane->information, margin, information_top, available, pane_scale(window, 44));
+    pane_place(pane->info_title, margin, info_title_top, available, title_height);
     for (size_t index = 0; index < pane->tiles.size(); index++) {
         int left = margin + static_cast<int>(index % columns) * (size + gap);
-        int top = tiles_top + static_cast<int>(index / columns) * (size + gap) - pane->offset;
+        int top = tiles_top + static_cast<int>(index / columns) * (size + gap);
         HWND tile = pane->tiles[index].window;
         pane_place(tile, left, top, width, size);
         pane_place(GetDlgItem(tile, 1), pane_scale(window, 8), pane_scale(window, 8), width - pane_scale(window, 16), pane_scale(window, 28));
         pane_place(GetDlgItem(tile, 2), pane_scale(window, 8), pane_scale(window, 44), width - pane_scale(window, 16), size - pane_scale(window, 56));
     }
     int rows = static_cast<int>((pane->tiles.size() + columns - 1) / columns);
-    int handlers_top = tiles_top + rows * (size + gap);
-    int title_height = pane_scale(window, 24), row_height = pane_scale(window, 32);
-    int field_gap = pane_scale(window, 8), label_width = pane_scale(window, 44);
-    int part = max(1, (available - label_width) / 4);
-    int heading_top = handlers_top - pane->offset;
-    int rows_top = heading_top + title_height + pane_scale(window, 34);
-    int buttons_top = rows_top + pane->handler_count * row_height + field_gap;
-    int button_gap = pane_scale(window, 8), handler_button = pane_scale(window, 120);
-    pane_place(pane->handler_title, margin, heading_top, available, title_height);
-    for (int column = 0; column < 3; column++) {
-        int left = margin + label_width + column * (part + field_gap);
-        int field_width = column == 2 ? max(1, margin + available - left) : part;
-        pane_place(pane->handler_header[column], left, heading_top + title_height + pane_scale(window, 6), field_width, pane_scale(window, 24));
-        for (int row = 0; row < 16; row++) {
-            HWND edit = pane->handler_edit[row * 3 + column];
-            pane_place(edit, left, rows_top + row * row_height, field_width, pane_scale(window, 26));
-            ShowWindow(edit, row < pane->handler_count ? SW_SHOW : SW_HIDE);
-        }
-    }
-    for (int row = 0; row < 16; row++) {
-        pane_place(pane->handler_label[row], margin, rows_top + row * row_height + pane_scale(window, 3), label_width, pane_scale(window, 24));
-        ShowWindow(pane->handler_label[row], row < pane->handler_count ? SW_SHOW : SW_HIDE);
-    }
-    pane_place(pane->handler_add, margin, buttons_top, handler_button, button_height);
-    pane_place(pane->handler_remove, margin + handler_button + button_gap, buttons_top, handler_button, button_height);
-    pane_place(pane->handler_save, margin + (handler_button + button_gap) * 2, buttons_top, handler_button, button_height);
-    pane_place(pane->handler_status, margin + (handler_button + button_gap) * 3, buttons_top,
-        max(1, available - (handler_button + button_gap) * 3), button_height);
-    EnableWindow(pane->handler_add, pane->handler_count < 16);
-    EnableWindow(pane->handler_remove, pane->handler_count > 3);
-    pane->height = buttons_top + pane->offset + button_height + margin;
+    pane->height = tiles_top + pane->offset + rows * (size + gap) + margin;
     SCROLLINFO scroll = { sizeof(scroll), SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL };
     scroll.nMax = max(0, pane->height - 1);
     scroll.nPage = client.bottom;
@@ -923,25 +1225,190 @@ static void pane_reveal(HWND window, PastePane *pane, HWND control)
     pane_layout(window, pane);
 }
 
+static const wchar_t *const handler_types[] = { L"Text", L"Image", L"Audio", L"HTML", L"File", L"Device", L"All" };
+#define HANDLER_TYPE_COUNT 7
+#define HANDLER_TYPE_ALL 6
+
+/* Index of a saved type name; an empty or unknown name gives the row default: PH1 Image, PH2 Text, others ALL. */
+static int handler_type_index(const wchar_t *name, int row)
+{
+    for (int index = 0; index < HANDLER_TYPE_COUNT; index++)
+        if (!lstrcmpi(name, handler_types[index]) || (index == 3 && !lstrcmpi(name, L"RichText/HTML"))) return index;
+    return row == 0 ? 1 : row == 1 ? 0 : HANDLER_TYPE_ALL;
+}
+
+/* Whether a clipboard format belongs to a handler type (index into handler_types, not ALL). */
+static bool format_in_type(DATA_INFO *format, int type)
+{
+    const wchar_t *name = format->format_name ? format->format_name : L"";
+    switch (type) {
+    case 0:   /* Text */
+        return format->format == CF_TEXT || format->format == CF_OEMTEXT || format->format == CF_UNICODETEXT;
+    case 1:   /* Image */
+        return format_is_ocr_image(format);
+    case 2:   /* Audio */
+        return format->format == CF_WAVE || format->format == CF_RIFF || StrStrI(name, L"audio") || StrStrI(name, L"wave");
+    case 3:   /* HTML (rich text / HTML) */
+        return StrStrI(name, L"rich text") || StrStrI(name, L"rtf") || StrStrI(name, L"html");
+    case 4:   /* File */
+        return format->format == CF_HDROP || StrStrI(name, L"FileName") || StrStrI(name, L"FileGroupDescriptor") ||
+            StrStrI(name, L"FileContents") || StrStrI(name, L"Shell IDList");
+    case 5:   /* Device: device or owner specific formats */
+        return format->format == CF_PALETTE || format->format == CF_PENDATA || format->format == CF_OWNERDISPLAY ||
+            (format->format >= CF_DSPTEXT && format->format <= CF_DSPENHMETAFILE) ||
+            (format->format >= CF_PRIVATEFIRST && format->format <= CF_PRIVATELAST);
+    }
+    return false;
+}
+
+/* A clip belongs to a type when any of its formats does; ALL takes every clip. */
+static bool clip_in_type(DATA_INFO *clip, int type)
+{
+    if (type == HANDLER_TYPE_ALL) return true;
+    for (DATA_INFO *format = clip->child; format; format = format->next)
+        if (format_in_type(format, type)) return true;
+    return false;
+}
+
+static int handler_row_type(const PastePane *pane, int row)
+{
+    LRESULT selected = SendMessage(pane->handler_type[row], CB_GETCURSEL, 0, 0);
+    return selected >= 0 && selected < HANDLER_TYPE_COUNT ? static_cast<int>(selected) : HANDLER_TYPE_ALL;
+}
+
+/* Applies the edited handlers when they differ from the saved ones; called when the viewer hides. */
 static void pane_save_handlers(HWND window, PastePane *pane)
 {
     OPTION_INFO candidate = option;
     candidate.config_handler_count = pane->handler_count;
+    bool changed = false;
     for (int row = 0; row < 16; row++) {
         auto &handler = candidate.config_handlers[row];
-        if (row >= pane->handler_count) { ZeroMemory(&handler, sizeof(handler)); continue; }
-        GetWindowText(pane->handler_edit[row * 3], handler.formats, ARRAYSIZE(handler.formats));
-        GetWindowText(pane->handler_edit[row * 3 + 1], handler.pattern, ARRAYSIZE(handler.pattern));
-        GetWindowText(pane->handler_edit[row * 3 + 2], handler.script, ARRAYSIZE(handler.script));
-        if ((!*handler.formats) != (!*handler.script)) {
-            SetWindowText(pane->handler_status, L"\uAC01 handler\uC5D0\uB294 \uB300\uC0C1 \uC11C\uC2DD\uACFC PowerShell \uCC98\uB9AC\uAC00 \uBAA8\uB450 \uD544\uC694\uD569\uB2C8\uB2E4.");
-            SetFocus(pane->handler_edit[row * 3 + (*handler.formats ? 2 : 0)]);
-            return;
+        if (row >= pane->handler_count) ZeroMemory(&handler, sizeof(handler));
+        else {
+            GetWindowText(pane->handler_edit[row * 2], handler.formats, ARRAYSIZE(handler.formats));
+            GetWindowText(pane->handler_edit[row * 2 + 1], handler.script, ARRAYSIZE(handler.script));
+            lstrcpyn(handler.type, handler_types[handler_row_type(pane, row)], ARRAYSIZE(handler.type));
+            *handler.pattern = 0;   /* the condition column was removed */
+        }
+        const auto &saved = option.config_handlers[row];
+        if (lstrcmp(handler.formats, saved.formats) || lstrcmp(handler.pattern, saved.pattern) ||
+            lstrcmp(handler.script, saved.script) || lstrcmp(handler.type, saved.type)) changed = true;
+    }
+    if (changed) SendMessage(GetParent(window), WM_PASTEPLUS_APPLY_HANDLERS, 0, reinterpret_cast<LPARAM>(&candidate));
+}
+
+/* Called when the viewer hides: saves the edited handlers, clears the result/log texts and makes every PH button start from the newest clip again. */
+extern "C" void pasteplus_on_hide(HWND window)
+{
+    PastePane *pane = reinterpret_cast<PastePane *>(GetWindowLongPtr(window, GWLP_USERDATA));
+    if (!pane) return;
+    pane_save_handlers(window, pane);
+    ZeroMemory(pane->clip_used, sizeof(pane->clip_used));
+    pane->follow_until = 0;
+    pane->handler_message.clear();
+    SetWindowText(pane->extracted, L"");
+    pane_set_status(pane, L"");
+}
+
+/* Removes a row; the rows below move up, and the editor never shrinks under 3 rows. */
+static void pane_delete_handler(HWND window, PastePane *pane, int row)
+{
+    if (row < 2) return;   /* PH1 and PH2 are fixed */
+    wchar_t text[2048];
+    for (int index = row; index + 1 < pane->handler_count; index++) {
+        for (int column = 0; column < 2; column++) {
+            GetWindowText(pane->handler_edit[(index + 1) * 2 + column], text, ARRAYSIZE(text));
+            SetWindowText(pane->handler_edit[index * 2 + column], text);
+        }
+        SendMessage(pane->handler_type[index], CB_SETCURSEL, handler_row_type(pane, index + 1), 0);
+    }
+    SetWindowText(pane->handler_edit[(pane->handler_count - 1) * 2], L"");
+    SetWindowText(pane->handler_edit[(pane->handler_count - 1) * 2 + 1], L"");
+    SendMessage(pane->handler_type[pane->handler_count - 1], CB_SETCURSEL, HANDLER_TYPE_ALL, 0);
+    if (pane->handler_count > 3) pane->handler_count--;
+    ZeroMemory(pane->clip_used, sizeof(pane->clip_used));
+    pane_layout(window, pane);
+}
+
+/* Plain text of a clip: its Unicode text, else its ANSI/OEM text. */
+static bool clip_text(DATA_INFO *clip, std::wstring &text)
+{
+    DATA_INFO *chosen = nullptr;
+    for (DATA_INFO *format = clip->child; format; format = format->next) {
+        if (!format->data || (format->format != CF_UNICODETEXT && format->format != CF_TEXT && format->format != CF_OEMTEXT)) continue;
+        if (!chosen || format->format == CF_UNICODETEXT) chosen = format;
+    }
+    if (!chosen) return false;
+    text = format_text(chosen, nullptr, true);
+    return !text.empty();
+}
+
+/* Plain text of the newest clip that holds a text format. */
+static std::wstring latest_text_clip(DATA_INFO *item)
+{
+    for (DATA_INFO *clip = item; clip; clip = clip->next) {
+        std::wstring text;
+        if (clip->type != TYPE_ITEM || !clip_text(clip, text)) continue;
+        if (text.size() > 30000) text.resize(30000);
+        return text;
+    }
+    return L"";
+}
+
+/* Starts the script registered in row `row` (the text currently shown in the editor) with the clip this button
+   reached: the newest clip on the first press, then one older clip per press. The result is reported in the
+   status line when the script ends. */
+static void pane_run_handler(HWND window, PastePane *pane, int row)
+{
+    wchar_t script[2048], message[96];
+    GetWindowText(pane->handler_edit[row * 2 + 1], script, ARRAYSIZE(script));
+    if (!*script) {
+        wsprintf(message, L"PH%d\uC5D0 \uB4F1\uB85D\uB41C handler\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.", row + 1);
+        pane_set_status(pane, message);
+        return;
+    }
+    if (pane->handler_running) { pane_set_status(pane, L"handler\uAC00 \uC2E4\uD589 \uC911\uC785\uB2C8\uB2E4."); return; }
+    int type = handler_row_type(pane, row);
+    DATA_INFO *clip = nullptr;
+    int number = 0, count = 0;
+    for (DATA_INFO *candidate = pane->history; candidate; candidate = candidate->next) {
+        if (candidate->type != TYPE_ITEM || !clip_in_type(candidate, type)) continue;
+        count++;
+        if (!clip && (!pane->clip_used[row] || CompareFileTime(&candidate->modified, &pane->clip_cursor[row]) < 0)) {
+            clip = candidate;
+            number = count;
         }
     }
-    bool saved = SendMessage(GetParent(window), WM_PASTEPLUS_APPLY_HANDLERS, 0, reinterpret_cast<LPARAM>(&candidate)) != FALSE;
-    SetWindowText(pane->handler_status, saved ? L"Handler\uB97C \uC800\uC7A5\uD588\uC2B5\uB2C8\uB2E4." :
-        L"Handler\uB97C \uC800\uC7A5\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4. \uB2E8\uCD95\uD0A4 \uCDA9\uB3CC\uACFC \uC800\uC7A5 \uAD8C\uD55C\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694.");
+    if (!clip) {
+        std::wstring label = type == HANDLER_TYPE_ALL ? L"" : std::wstring(handler_types[type]) + L" ";
+        pane_set_status(pane, (L"\uB354 \uC624\uB798\uB41C " + label + L"clip\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.").c_str());
+        return;
+    }
+    HandlerRun *run = new(std::nothrow) HandlerRun;
+    if (!run) return;
+    run->row = row;
+    run->number = number;
+    run->count = count;
+    run->type = handler_types[type];
+    run->clip_time = clip->modified;
+    run->has_text = clip_text(clip, run->clip_text);
+    for (DATA_INFO *format = clip->child; format && !run->image; format = format->next)
+        if (format_is_ocr_image(format)) run->image = data_item_copy(format, FALSE, FALSE, nullptr);
+    wchar_t temporary[MAX_PATH];
+    GetTempPath(ARRAYSIZE(temporary), temporary);
+    run->clip_dir = std::wstring(temporary) + L"ClipMaster\\clip_" + std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(row);
+    if (!handler_prepare(script, *run)) { pane_set_status(pane, run->error.c_str()); delete run; return; }
+    pane->clip_cursor[row] = clip->modified;
+    pane->clip_used[row] = true;
+    pane_set_status(pane, (run->target + L" \uC2E4\uD589 \uC911...").c_str());
+    pane->handler_running = true;
+    try { std::thread(handler_worker, window, run).detach(); }
+    catch (...) {
+        pane->handler_running = false;
+        delete run;
+        pane_set_status(pane, L"handler\uB97C \uC2E4\uD589\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
+    }
 }
 
 static void pane_text_paste(HWND window, const std::wstring &text)
@@ -957,22 +1424,6 @@ static void pane_text_paste(HWND window, const std::wstring &text)
     if (!format) { GlobalFree(memory); return; }
     SendMessage(GetParent(window), WM_PASTEPLUS_PASTE, 0, reinterpret_cast<LPARAM>(format));
     data_free(format);
-}
-
-static bool pane_text_copy(HWND window, const std::wstring &text)
-{
-    if (text.empty()) return false;
-    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
-    void *destination = memory ? GlobalLock(memory) : nullptr;
-    if (!destination) { if (memory) GlobalFree(memory); return false; }
-    CopyMemory(destination, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
-    GlobalUnlock(memory);
-    DATA_INFO *format = data_create_data(CF_UNICODETEXT, const_cast<wchar_t *>(L"UNICODE TEXT"), memory,
-        static_cast<DWORD>((text.size() + 1) * sizeof(wchar_t)), FALSE, nullptr);
-    if (!format) { GlobalFree(memory); return false; }
-    bool copied = SendMessage(GetParent(window), WM_PASTEPLUS_COPY, 0, reinterpret_cast<LPARAM>(format)) != FALSE;
-    data_free(format);
-    return copied;
 }
 
 static std::wstring clip_date_text(const FILETIME &stamp)
@@ -994,30 +1445,6 @@ static std::wstring edit_line_breaks(const std::wstring &text)
         else result += text[index];
     }
     return result;
-}
-
-/* Reads the next older image clip each time it is pressed; the first press uses the newest one. */
-static void pane_extract_text(HWND window, PastePane *pane)
-{
-    if (pane->image_clips.empty()) { SetWindowText(pane->status, L"No image clip exists."); return; }
-    if (pane->next_image >= pane->image_clips.size()) { SetWindowText(pane->status, L"No older image clip."); return; }
-    DATA_INFO *clip = pane->image_clips[pane->next_image], *format = nullptr;
-    for (DATA_INFO *candidate = clip->child; candidate; candidate = candidate->next)
-        if (format_is_ocr_image(candidate)) { format = candidate; break; }
-    pane->ocr_clip_time = clip->modified;
-    pane->ocr_clip_number = ++pane->next_image;
-    DATA_INFO *image = format ? data_item_copy(format, FALSE, FALSE, nullptr) : nullptr;
-    if (!image) { SetWindowText(pane->status, L"Could not prepare the image for OCR."); return; }
-    pane->ocr_running = true;
-    EnableWindow(pane->extract_text, FALSE);
-    SetWindowText(pane->status, L"Recognizing text...");
-    try { std::thread(extract_text_worker, window, image).detach(); }
-    catch (...) {
-        pane->ocr_running = false;
-        EnableWindow(pane->extract_text, TRUE);
-        data_free(image);
-        SetWindowText(pane->status, L"Could not start OCR.");
-    }
 }
 
 static void pane_paste_image(HWND window, PastePane *pane, DATA_INFO *selected)
@@ -1047,44 +1474,70 @@ static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM parameter, L
         pane = new(std::nothrow) PastePane;
         if (!pane) return -1;
         SetWindowLongPtr(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pane));
-        pane->information = pane_control(window, L"STATIC", L"", SS_LEFT, 100);
-        pane->status = pane_control(window, L"STATIC", L"", SS_LEFT, 101);
-        pane->extract_text = pane_control(window, L"BUTTON", L"Extract text", BS_OWNERDRAW | WS_TABSTOP, 102);
-        pane->extracted = pane_control(window, L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, 103);
-        pasteplus_button_style(pane->extract_text, PASTEPLUS_BUTTON_PRIMARY);
         pane->handler_count = min(16, max(3, option.config_handler_count));
-        pane->handler_title = pane_control(window, L"STATIC", L"Paste handler", SS_LEFT, 2000);
-        static const wchar_t *handler_titles[] = { L"\uB300\uC0C1", L"\uC870\uAC74", L"\uCC98\uB9AC (PowerShell)" };
+        pane->handler_title = pane_control(window, L"STATIC", L"Paste Handler", SS_OWNERDRAW, 2000);
+        static const wchar_t *handler_titles[] = { L"type", L"tool", L"Handler (ps1/cmd/bat/exe)" };
         for (int column = 0; column < 3; column++)
             pane->handler_header[column] = pane_control(window, L"STATIC", handler_titles[column], SS_LEFT, 2001 + column);
         for (int row = 0; row < 16; row++) {
             wchar_t label[8];
             wsprintf(label, L"PH%d", row + 1);
-            pane->handler_label[row] = pane_control(window, L"STATIC", label, SS_LEFT, 2010 + row);
-            for (int column = 0; column < 3; column++) {
-                const wchar_t *text = column == 0 ? option.config_handlers[row].formats :
-                    column == 1 ? option.config_handlers[row].pattern : option.config_handlers[row].script;
-                HWND edit = pane_control(window, L"EDIT", text, ES_AUTOHSCROLL | WS_TABSTOP, 2100 + row * 3 + column);
-                SendMessage(edit, EM_SETLIMITTEXT, column == 0 ? 127 : column == 1 ? 255 : 2047, 0);
-                pane->handler_edit[row * 3 + column] = edit;
+            pane->handler_delete[row] = pane_control(window, L"BUTTON", L"\u00D7", BS_OWNERDRAW | WS_TABSTOP, 2300 + row);
+            pasteplus_button_style(pane->handler_delete[row], PASTEPLUS_BUTTON_ICON);
+            pane->handler_run[row] = pane_control(window, L"BUTTON", label, BS_OWNERDRAW | WS_TABSTOP, 2010 + row);
+            pasteplus_button_style(pane->handler_run[row], PASTEPLUS_BUTTON_OLIVE);
+            pane->handler_type[row] = pane_control(window, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 2400 + row);
+            for (const wchar_t *name : handler_types) SendMessage(pane->handler_type[row], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+            SendMessage(pane->handler_type[row], CB_SETCURSEL, handler_type_index(option.config_handlers[row].type, row), 0);
+            for (int column = 0; column < 2; column++) {
+                const wchar_t *text = column == 0 ? option.config_handlers[row].formats : option.config_handlers[row].script;
+                HWND edit = pane_control(window, L"EDIT", text, ES_AUTOHSCROLL | WS_TABSTOP, 2100 + row * 2 + column);
+                SendMessage(edit, EM_SETLIMITTEXT, column == 0 ? 127 : 2047, 0);
+                pane->handler_edit[row * 2 + column] = edit;
             }
         }
-        pane->handler_add = pane_control(window, L"BUTTON", L"Handler \uCD94\uAC00", BS_OWNERDRAW | WS_TABSTOP, 2200);
-        pane->handler_remove = pane_control(window, L"BUTTON", L"\uB9C8\uC9C0\uB9C9 \uD589 \uC0AD\uC81C", BS_OWNERDRAW | WS_TABSTOP, 2201);
-        pane->handler_save = pane_control(window, L"BUTTON", L"Handler \uC800\uC7A5", BS_OWNERDRAW | WS_TABSTOP, 2202);
-        pane->handler_status = pane_control(window, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 2203);
-        pasteplus_button_style(pane->handler_add, PASTEPLUS_BUTTON_NORMAL);
-        pasteplus_button_style(pane->handler_remove, PASTEPLUS_BUTTON_NORMAL);
-        pasteplus_button_style(pane->handler_save, PASTEPLUS_BUTTON_PRIMARY);
+        /* PH1 and PH2 are fixed slots (no delete button); an empty slot gets its default. */
+        auto seed = [&](int row, const wchar_t *tool, const wchar_t *script_name) {
+            const auto &saved = option.config_handlers[row];
+            bool legacy = !lstrcmpi(saved.script, L"builtin");   /* PH1 once used the built-in text extraction */
+            if ((*saved.formats || *saved.script) && !legacy) return;
+            wchar_t path[MAX_PATH];
+            GetModuleFileName(nullptr, path, ARRAYSIZE(path));
+            PathRemoveFileSpec(path);
+            PathAppend(path, script_name);
+            SetWindowText(pane->handler_edit[row * 2], tool);
+            SetWindowText(pane->handler_edit[row * 2 + 1], path);
+        };
+        seed(0, L"\uD604\uC7AC clip image\uB85C\uBD80\uD130 text \uCD94\uCD9C", L"extract_text.ps1");
+        seed(1, L"\uD604\uC7AC text clip\uC5D0\uC11C enter\uB97C \uC81C\uAC70\uD558\uC5EC 1\uC904\uB85C \uB9CC\uB4E4\uAE30", L"remove_enter.ps1");
+        EnableWindow(pane->handler_delete[0], FALSE);
+        for (int row = 0; row < 16; row++) {
+            pane->handler_folder[row] = pane_control(window, L"BUTTON", L"", BS_OWNERDRAW, 2500 + row);
+            pasteplus_button_style(pane->handler_folder[row], PASTEPLUS_BUTTON_FOLDER);
+        }
+        for (int row = 0; row < 16; row++) pane_update_folder(pane, row);
+        EnableWindow(pane->handler_delete[1], FALSE);
+        pane->handler_add = pane_control(window, L"BUTTON", L"+", BS_OWNERDRAW | WS_TABSTOP, 2200);
+        pasteplus_button_style(pane->handler_add, PASTEPLUS_BUTTON_ICON);
+        pane->information = pane_control(window, L"STATIC", L"", SS_LEFT, 100);
+        pane->info_title = pane_control(window, L"STATIC", L"Current Clip Info", SS_OWNERDRAW, 106);
+        pane->status = pane_control(window, L"STATIC", L"status: ", SS_LEFT | SS_NOPREFIX, 101);
+        pane->result_label = pane_control(window, L"STATIC", L"result", SS_CENTER | SS_CENTERIMAGE | WS_BORDER, 104);
+        pane->extracted = pane_control(window, L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, 103);
+        pane->handler_call = pane_control(window, L"STATIC", L"", SS_LEFTNOWORDWRAP | SS_NOPREFIX, 105);
+        pane_update_call(pane);
         return 0;
     }
     if (!pane) return DefWindowProc(window, message, parameter, data);
     switch (message) {
     case WM_SIZE:
     case WM_DPICHANGED_AFTERPARENT: pane_layout(window, pane); return 0;
-        case WM_DRAWITEM:
-            if (pasteplus_button_draw(reinterpret_cast<DRAWITEMSTRUCT *>(data))) return TRUE;
-            break;
+    case WM_DRAWITEM: {
+        const DRAWITEMSTRUCT *draw = reinterpret_cast<DRAWITEMSTRUCT *>(data);
+        if (draw->CtlType == ODT_STATIC) { pane_draw_heading(draw); return TRUE; }
+        if (pasteplus_button_draw(draw)) return TRUE;
+        break;
+    }
     case WM_MOUSEWHEEL:
     case WM_VSCROLL: {
         SCROLLINFO scroll = { sizeof(scroll), SIF_ALL };
@@ -1107,57 +1560,81 @@ static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM parameter, L
     }
     case WM_COMMAND: {
         int identifier = LOWORD(parameter);
-        if (identifier >= 2100 && identifier < 2100 + 48) {
+        if (identifier >= 2100 && identifier < 2100 + 32) {
             if (HIWORD(parameter) == EN_SETFOCUS) pane_reveal(window, pane, reinterpret_cast<HWND>(data));
-        } else if (identifier == 2200 || identifier == 2201) {
-            pane->handler_count = min(16, max(3, pane->handler_count + (identifier == 2200 ? 1 : -1)));
-            SetWindowText(pane->handler_status, L"");
-            pane_layout(window, pane);
-            pane_reveal(window, pane, pane->handler_save);
-        } else if (identifier == 2202) {
-            pane_save_handlers(window, pane);
-        } else if (identifier == 102) {
-            if (!pane->ocr_running) pane_extract_text(window, pane);
+            else if (HIWORD(parameter) == EN_CHANGE) {
+                if (identifier == 2101) pane_update_call(pane);
+                if (identifier & 1) pane_update_folder(pane, (identifier - 2100) / 2);
+            }
+        } else if (identifier >= 2400 && identifier < 2400 + 16) {
+            if (HIWORD(parameter) == CBN_SETFOCUS) pane_reveal(window, pane, reinterpret_cast<HWND>(data));
+        } else if (identifier >= 2010 && identifier < 2010 + 16) {
+            pane_run_handler(window, pane, identifier - 2010);
+        } else if (identifier >= 2500 && identifier < 2500 + 16) {
+            pane_open_folder(pane, identifier - 2500);
+        } else if (identifier >= 2300 && identifier < 2300 + 16) {
+            pane_delete_handler(window, pane, identifier - 2300);
+        } else if (identifier == 2200) {
+            if (pane->handler_count < 16) {
+                pane->handler_count++;
+                pane_layout(window, pane);
+                SetFocus(pane->handler_edit[(pane->handler_count - 1) * 2]);
+            }
         } else if (identifier >= 1000 && identifier < 1000 + static_cast<int>(pane->tiles.size())) {
             FormatTile &tile = pane->tiles[identifier - 1000];
             if (tile.handler < 0 && format_is_ocr_image(tile.format)) pane_paste_image(window, pane, tile.format);
             else if (tile.handler < 0) SendMessage(GetParent(window), WM_PASTEPLUS_PASTE, 0, reinterpret_cast<LPARAM>(tile.format));
             else {
                 std::wstring output, error;
-                SetWindowText(pane->status, L"Processing...");
+                pane_set_status(pane, L"Processing...");
                 UpdateWindow(pane->status);
                 HCURSOR previous = SetCursor(LoadCursor(nullptr, IDC_WAIT));
                 bool result = powershell_transform(option.config_handlers[tile.handler].pattern,
                     option.config_handlers[tile.handler].script, format_text(tile.format, nullptr, true), output, error);
                 SetCursor(previous);
-                SetWindowText(pane->status, result ? L"" : error.c_str());
+                pane_set_status(pane, result ? L"" : error.c_str());
                 if (result) pane_text_paste(window, output);
             }
         }
         return 0;
     }
-    case WM_PASTEPLUS_OCR_DONE: {
-        OcrCompletion *completion = reinterpret_cast<OcrCompletion *>(data);
-        pane->ocr_running = false;
-        EnableWindow(pane->extract_text, !pane->image_clips.empty());
-        if (completion) {
-            wchar_t position[96];
-            std::wstring message;
-            wsprintf(position, L"Image clip %d of %d (", static_cast<int>(pane->ocr_clip_number),
-                static_cast<int>(pane->image_clips.size()));
-            message = std::wstring(position) + clip_date_text(pane->ocr_clip_time) + L"): ";
-            if (!completion->text.empty()) {
-                SetWindowText(pane->extracted, edit_line_breaks(completion->text).c_str());
-                message += pane_text_copy(window, completion->text) ? L"text extracted and copied to the clipboard." :
-                    L"text was extracted but could not be copied.";
-            } else {
-                SetWindowText(pane->extracted, L"");
-                message += completion->error;
+    case WM_PASTEPLUS_HANDLER_DONE: {
+        HandlerRun *run = reinterpret_cast<HandlerRun *>(data);
+        pane->handler_running = false;
+        if (!run) return 0;
+        bool success = run->started && !run->timed_out && run->exit_code == 0;
+        std::wstring message;
+        if (!run->started) message = run->error;
+        else {
+            wchar_t code[48];
+            message = run->target + L"\uAC00 \uC2E4\uD589\uB418\uC5C8\uC2B5\uB2C8\uB2E4. ";
+            if (run->timed_out) message += L"failed (timed out after 30 s)";
+            else {
+                wsprintf(code, L" (exit code %d)", static_cast<int>(run->exit_code));
+                message += (success ? L"success" : L"failed") + std::wstring(code);
             }
-            if (pane->ocr_clip_number < pane->image_clips.size()) message += L" Press Extract text again for an older image.";
-            SetWindowText(pane->status, message.c_str());
-            delete completion;
+            wchar_t clip[64];
+            wsprintf(clip, L"\r\nclip %d of %d (", run->number, run->count);
+            message += std::wstring(clip) + clip_date_text(run->clip_time) + L")";
+            std::wstring log;
+            bool newline = false;
+            for (wchar_t character : run->log) {
+                if (character == L'\r' || character == L'\n') { newline = true; continue; }
+                if (newline && !log.empty()) log += L" | ";
+                newline = false;
+                log += character;
+            }
+            if (log.size() > 400) { log.resize(400); log += L"..."; }
+            if (!log.empty()) message += L"\r\nlog: " + log;
         }
+        pane->handler_message = message;
+        pane_set_status(pane, message.c_str());
+        if (success) {
+            /* the script's new clip arrives in the history shortly; the refresh it triggers keeps this result */
+            pane->follow_until = GetTickCount64() + 3000;
+            SetWindowText(pane->extracted, edit_line_breaks(pane->latest_text).c_str());
+        }
+        delete run;
         return 0;
     }
     case WM_CTLCOLORSTATIC:
@@ -1217,16 +1694,7 @@ extern "C" void pasteplus_refresh(HWND window, DATA_INFO *item)
             tail = &copy->next;
         }
     }
-    /* Image clips, newest first: "Extract text" starts with the current clip if it holds an image,
-       otherwise with the newest clip that does, and each further press goes one image older. */
-    for (DATA_INFO *clip = item; clip; clip = clip->next) {
-        if (clip->type != TYPE_ITEM) continue;
-        for (DATA_INFO *format = clip->child; format; format = format->next) {
-            if (!format_is_ocr_image(format)) continue;
-            pane->image_clips.push_back(clip);
-            break;
-        }
-    }
+    pane->history = item;
     int total = 0, duplicate = 0, unavailable = 0, pasteable = 0;
     if (pane->snapshot) {
         for (DATA_INFO *format = pane->snapshot->child; format; format = format->next) {
@@ -1278,13 +1746,12 @@ extern "C" void pasteplus_refresh(HWND window, DATA_INFO *item)
     wsprintf(information, L"%s\r\nFormats: %d    Duplicates / Unicode aliases: %d    Pasteable: %d    Unavailable: %d",
         *date ? date : L"No captured clip", total, duplicate, pasteable, unavailable);
     SetWindowText(pane->information, information);
-    EnableWindow(pane->extract_text, !pane->ocr_running && !pane->image_clips.empty());
-    SetWindowText(pane->extracted, L"");
-    if (pane->image_clips.empty()) SetWindowText(pane->status, L"No image clip exists.");
-    else if (pane->image_clips[0] != item)
-        SetWindowText(pane->status, (L"Extract text starts with the newest image clip (" +
-            clip_date_text(pane->image_clips[0]->modified) + L").").c_str());
-    else SetWindowText(pane->status, L"");
+    pane->latest_text = latest_text_clip(item);
+    /* The result and log texts stay across tab switches and refreshes; only hiding to the tray clears them. */
+    if (GetTickCount64() < pane->follow_until) {
+        SetWindowText(pane->extracted, edit_line_breaks(pane->latest_text).c_str());
+        pane_set_status(pane, pane->handler_message.c_str());
+    }
     pane_layout(window, pane);
 }
 
@@ -1488,52 +1955,29 @@ static HBITMAP create_image_preview(DATA_INFO *format, UINT max_width, UINT max_
     return image;
 }
 
-static bool ocr_runtime_available()
+/* Writes the image of a clip as an opaque PNG file. */
+static bool write_png(const wchar_t *path, DATA_INFO *image)
 {
-    HMODULE winrt = LoadLibrary(L"api-ms-win-core-winrt-l1-1-0.dll");
-    HMODULE winrt_error = LoadLibrary(L"api-ms-win-core-winrt-error-l1-1-1.dll");
-    if (winrt) FreeLibrary(winrt);
-    if (winrt_error) FreeLibrary(winrt_error);
-    return winrt != nullptr && winrt_error != nullptr;
-}
-
-static void extract_text_worker(HWND window, DATA_INFO *image)
-{
-    OcrCompletion *completion = new(std::nothrow) OcrCompletion;
-    if (!completion) { data_free(image); return; }
-    bool initialized = false;
-    if (!ocr_runtime_available()) completion->error = L"OCR requires Windows 10 or later.";
-    else try {
-        winrt::init_apartment(winrt::apartment_type::multi_threaded);
-        initialized = true;
-        std::vector<BYTE> pixels;
-        UINT width = 0, height = 0;
-        if (!image_to_pixels(image, pixels, width, height)) completion->error = L"Could not decode the clipboard image.";
-        else {
-            auto engine = winrt::Windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages();
-            if (!engine) {
-                wchar_t locale[LOCALE_NAME_MAX_LENGTH] = {};
-                if (GetUserDefaultLocaleName(locale, ARRAYSIZE(locale)))
-                    engine = winrt::Windows::Media::Ocr::OcrEngine::TryCreateFromLanguage(
-                        winrt::Windows::Globalization::Language(locale));
-            }
-            if (!engine) completion->error = L"No OCR language is installed for the current Windows profile.";
-            else {
-                auto buffer = winrt::Windows::Security::Cryptography::CryptographicBuffer::CreateFromByteArray(
-                    winrt::array_view<uint8_t const>(pixels.data(), pixels.size()));
-                auto bitmap = winrt::Windows::Graphics::Imaging::SoftwareBitmap::CreateCopyFromBuffer(buffer,
-                    winrt::Windows::Graphics::Imaging::BitmapPixelFormat::Bgra8, width, height,
-                    winrt::Windows::Graphics::Imaging::BitmapAlphaMode::Ignore);
-                completion->text = engine.RecognizeAsync(bitmap).get().Text().c_str();
-                if (completion->text.empty()) completion->error = L"No text was found in the image.";
-            }
-        }
-    } catch (const winrt::hresult_error &error) {
-        completion->error = error.message().c_str();
-    } catch (...) {
-        completion->error = L"OCR failed.";
-    }
-    if (initialized) winrt::uninit_apartment();
-    data_free(image);
-    if (!PostMessage(window, WM_PASTEPLUS_OCR_DONE, 0, reinterpret_cast<LPARAM>(completion))) delete completion;
+    std::vector<BYTE> pixels;
+    UINT width = 0, height = 0;
+    if (!image_to_pixels(image, pixels, width, height)) return false;
+    for (size_t index = 3; index < pixels.size(); index += 4) pixels[index] = 0xFF;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    return SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->CreateStream(&stream)) &&
+        SUCCEEDED(stream->InitializeFromFilename(path, GENERIC_WRITE)) &&
+        SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
+        SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+        SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) &&
+        SUCCEEDED(frame->Initialize(nullptr)) &&
+        SUCCEEDED(frame->SetSize(width, height)) &&
+        SUCCEEDED(frame->SetPixelFormat(&format)) &&
+        SUCCEEDED(frame->WritePixels(height, width * 4, static_cast<UINT>(pixels.size()), pixels.data())) &&
+        SUCCEEDED(frame->Commit()) &&
+        SUCCEEDED(encoder->Commit());
 }

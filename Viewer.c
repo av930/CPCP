@@ -2494,15 +2494,9 @@ static int settings_block_exclude(HWND panel, int dpi, int offset, int x, int y,
 
 static int settings_block_handler(HWND panel, int dpi, int offset, int x, int y, int w)
 {
-	int index;
-	int label_width = min(164, (w - 24) / 2);
-	settings_place(panel, dpi, offset, 6004, x, y, w, 164);
+	settings_place(panel, dpi, offset, 6004, x, y, w, 64);
 	settings_place(panel, dpi, offset, 5116, x + 12, y + 26, w - 24, 24);
-	for (index = 0; index < 3; index++) {
-		settings_place(panel, dpi, offset, 6440 + index, x + 12, y + 58 + index * 30, label_width, 24);
-		settings_place(panel, dpi, offset, 5440 + index, x + 20 + label_width, y + 54 + index * 30, w - label_width - 32, 24);
-	}
-	return 164;
+	return 64;
 }
 
 static int settings_block_program(HWND panel, int dpi, int offset, int x, int y, int w)
@@ -2719,7 +2713,7 @@ static void viewer_create_settings(const HWND hWnd)
 	int value;
 	const CLIPMASTER_SETTING *setting;
 	const TCHAR *groups[] = { TEXT("기본 설정"), TEXT("히스토리 보존 정책"), TEXT("단축키"),
-		TEXT("저장 제외 clip category"), TEXT("붙여넣기 handler (서식명, 콤마로 구분)"), TEXT("프로그램 기능") };
+		TEXT("저장 제외 clip category"), TEXT("붙여넣기 handler"), TEXT("프로그램 기능") };
 	SetWindowSubclass(panel, viewer_settings_proc, 1, 0);
 	viewer_settings_font(panel);
 	for (index = 0; index < ARRAYSIZE(groups); index++) {
@@ -2775,15 +2769,6 @@ static void viewer_create_settings(const HWND hWnd)
 				cm_hotkey_edit(edit, main_wnd);
 				top += 34;
 			}
-		}
-	}
-	{
-		const TCHAR *names[] = { TEXT("특수 서식 제외"), TEXT("Unicode text 변환"), TEXT("이미지 서식 선택") };
-		const TCHAR *values[] = { option.config_handler_special, option.config_handler_unicode, option.config_handler_image };
-		for (index = 0; index < 3; index++) {
-			viewer_setting_control(panel, TEXT("STATIC"), names[index], 0, 6440 + index, 0, 0, 1, 1);
-			HWND edit = viewer_setting_control(panel, TEXT("EDIT"), values[index], ES_AUTOHSCROLL | WS_TABSTOP, 5440 + index, 0, 0, 1, 1);
-			SendMessage(edit, EM_SETLIMITTEXT, 255, 0);
 		}
 	}
 	viewer_setting_control(panel, TEXT("STATIC"), TEXT("연속 실행 간격"), 0, 6430, 0, 0, 1, 1);
@@ -2880,9 +2865,6 @@ static BOOL viewer_save_settings(const HWND hWnd)
 		return FALSE;
 	}
 	candidate.config_paste_interval = (int)value;
-	GetDlgItemText(panel, 5440, candidate.config_handler_special, 256);
-	GetDlgItemText(panel, 5441, candidate.config_handler_unicode, 256);
-	GetDlgItemText(panel, 5442, candidate.config_handler_image, 256);
 	option = candidate;
 	if (!SendMessage(main_wnd, WM_CONFIG_APPLY, 0, (LPARAM)&previous)) {
 		option = previous;
@@ -3931,9 +3913,6 @@ static LRESULT CALLBACK viewer_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 		if (lParam != 0) viewer_paste_clip(hWnd, (DATA_INFO *)lParam, TRUE);
 		break;
 
-	case WM_PASTEPLUS_COPY:
-		return lParam != 0 ? SendMessage(main_wnd, WM_ITEM_TO_CLIPBOARD_EXACT, 0, lParam) : FALSE;
-
 	case WM_TILE_NEW:
 	case WM_TILE_EDIT:
 	case WM_TILE_DELETE:
@@ -4077,6 +4056,11 @@ static LRESULT CALLBACK viewer_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 
 	case WM_VIEWER_SELECT_TAB:
 		viewer_select_tab(hWnd, (int)wParam);
+		break;
+
+	case WM_SHOWWINDOW:
+		// Viewer hidden (tray): save the paste handler edits and restart the PH buttons from the newest clip.
+		if (wParam == FALSE && lParam == 0) pasteplus_on_hide(GetDlgItem(hWnd, ID_CLIPMASTER_PASTEPLUS));
 		break;
 
 	case WM_PASTEPLUS_APPLY_HANDLERS:

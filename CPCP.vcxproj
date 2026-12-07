@@ -300,4 +300,8 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
+  <!-- PastePlus PH1 and PH2 run these scripts from the folder of CPCP.exe, as an installed copy does. -->
+  <Target Name="CopyPasteHandlerScripts" AfterTargets="Build">
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\Installer\extract_text.ps1;$(MSBuildProjectDirectory)\Installer\remove_enter.ps1" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

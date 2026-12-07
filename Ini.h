@@ -288,6 +288,7 @@ typedef struct _OPTION_INFO {
 	int config_handler_count;
 	struct {
 		TCHAR formats[128];
+		TCHAR type[16];
 		TCHAR pattern[256];
 		TCHAR script[2048];
 	} config_handlers[16];
