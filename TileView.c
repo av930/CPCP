@@ -534,10 +534,62 @@ static void tile_find_slot(const TILE_COLUMN *column, int group_row, int span_wi
 }
 
 /*
+ * Puts one text clip of `height` into the text columns, moving on to the next column when it would end below `limit`
+ * (the last column never moves on). bounds and divider receive the clip and its 12-hour divider; either may be NULL.
+ */
+static void tile_place_text(TILE_COLUMN *columns, int text_count, int *current, const SYSTEMTIME *date, int width,
+    int height, int limit, int margin, int header, int text_gap, RECT *bounds, RECT *divider)
+{
+    TILE_COLUMN *column;
+    BOOL need_divider;
+    for (;;) {
+        column = &columns[*current];
+        need_divider = !column->has_date || !tile_same_period(&column->date, date);
+        if (column->has_date && *current + 1 < text_count &&
+            column->y + (need_divider ? header : 0) + height > limit) {
+            TILE_COLUMN *next = &columns[*current + 1];
+            next->date = column->date;
+            next->has_date = TRUE;
+            next->continued = TRUE;
+            next->y = margin + header;
+            (*current)++;
+            continue;
+        }
+        break;
+    }
+    if (need_divider) {
+        if (column->continued) column->y = margin;
+        if (divider != NULL) SetRect(divider, column->x, column->y, column->x + column->width, column->y + header);
+        column->y += header;
+        column->date = *date;
+        column->has_date = TRUE;
+    }
+    column->continued = FALSE;
+    if (bounds != NULL) SetRect(bounds, column->x, column->y, column->x + min(width, column->width), column->y + height);
+    column->y += height + text_gap;
+}
+
+/* Bottom of the last text column when the text clips are placed into columns capped at `limit` (dry run). */
+static int tile_text_fill_bottom(const TILE_COLUMN *columns, int text_count, const TILE_ENTRY *entries, int count,
+    const int *heights, int limit, int margin, int header, int text_gap)
+{
+    TILE_COLUMN trial[5];
+    int current = 0, index;
+    CopyMemory(trial, columns, text_count * sizeof(TILE_COLUMN));
+    for (index = 0; index < count; index++) {
+        if (entries[index].image != NULL) continue;
+        tile_place_text(trial, text_count, &current, &entries[index].date, 0, heights[index], limit, margin, header,
+            text_gap, NULL, NULL);
+    }
+    return trial[text_count - 1].y - (trial[text_count - 1].has_date ? text_gap : 0);
+}
+
+/*
  * Isolated vertical layout, a queue: the newest clip is at the top left and every older clip follows. Text clips
- * fill the text columns one after another (a column is full at the window height, the last one keeps growing and
- * scrolls); images do the same in the image columns on a cell grid. Columns are at most 416px wide and every column
- * has its own 12-hour dividers.
+ * fill the text columns one after another (a column is full at the window height; the last one keeps growing and
+ * scrolls). Once even the last column is taller than the window, the columns are balanced instead: the shortest
+ * column height that holds every text clip. Images do the same in the image columns on a cell grid. Columns are at
+ * most 416px wide and every column has its own 12-hour dividers.
  */
 static void tile_layout_vertical(HWND window, TILE_VIEW *view, const RECT *client)
 {
@@ -560,6 +612,8 @@ static void tile_layout_vertical(HWND window, TILE_VIEW *view, const RECT *clien
     int capacity = view->count * 2 + 16;
     int row_capacity = view->count * 2 + 8;
     int image_width = 0, text_count, image_count, total, natural, usable, text_width, image_column_width;
+    int *text_heights = NULL;
+    int text_tile_width = 0, text_limit = limit, text_extent = 0;
     int index, width, height, span, x, bottom;
 
     ZeroMemory(columns, sizeof(columns));
@@ -611,6 +665,29 @@ static void tile_layout_vertical(HWND window, TILE_VIEW *view, const RECT *clien
         x += columns[index].width + column_gap;
     }
     if (view->lines == NULL) allocated = FALSE;
+    if (view->count) {
+        text_heights = mem_alloc(view->count * sizeof(int));
+        if (text_heights == NULL) allocated = FALSE;
+    }
+    for (index = 0; allocated && index < view->count; index++) {
+        entry = &view->entries[index];
+        text_heights[index] = 0;
+        if (entry->image != NULL) continue;
+        tile_vertical_text_size(window, context, entry, text_width, badge_pad, &text_tile_width, &text_heights[index]);
+        text_extent += header + text_heights[index] + text_gap;
+    }
+    /* Every text column is full at the window height: balance the columns instead of letting the last one grow. */
+    if (allocated && tile_text_fill_bottom(columns, text_count, view->entries, view->count, text_heights, limit,
+        margin, header, text_gap) > limit) {
+        int low = limit, high = margin + text_extent + margin;
+        while (low < high) {
+            int middle = low + (high - low) / 2;
+            if (tile_text_fill_bottom(columns, text_count, view->entries, view->count, text_heights, middle,
+                margin, header, text_gap) <= middle) high = middle;
+            else low = middle + 1;
+        }
+        text_limit = low;
+    }
 
     image_current = text_count;
     for (index = 0; allocated && index < view->count; index++) {
@@ -618,34 +695,9 @@ static void tile_layout_vertical(HWND window, TILE_VIEW *view, const RECT *clien
         entry = &view->entries[index];
         SetRectEmpty(&entry->divider);
         if (entry->image == NULL) {
-            BOOL need_divider;
-            tile_vertical_text_size(window, context, entry, text_width, badge_pad, &width, &height);
-            for (;;) {
-                column = &columns[text_current];
-                need_divider = !column->has_date || !tile_same_period(&column->date, &entry->date);
-                if (column->has_date && text_current + 1 < text_count &&
-                    column->y + (need_divider ? header : 0) + height > limit) {
-                    TILE_COLUMN *next = &columns[text_current + 1];
-                    next->date = column->date;
-                    next->has_date = TRUE;
-                    next->continued = TRUE;
-                    next->y = margin + header;
-                    text_current++;
-                    continue;
-                }
-                break;
-            }
-            if (need_divider) {
-                if (column->continued) column->y = margin;
-                SetRect(&entry->divider, column->x, column->y, column->x + column->width, column->y + header);
-                column->y += header;
-                column->date = entry->date;
-                column->has_date = TRUE;
-            }
-            column->continued = FALSE;
-            SetRect(&entry->bounds, column->x, column->y, column->x + min(width, column->width), column->y + height);
+            tile_place_text(columns, text_count, &text_current, &entry->date, text_tile_width, text_heights[index],
+                text_limit, margin, header, text_gap, &entry->bounds, &entry->divider);
             if (view->bands != NULL) view->bands[index] = text_current;
-            column->y += height + text_gap;
         } else {
             int span_width, span_height, row, cell_column, check, group_y, group_row;
             BOOL need_divider;
@@ -695,6 +747,7 @@ static void tile_layout_vertical(HWND window, TILE_VIEW *view, const RECT *clien
             if (view->bands != NULL) view->bands[index] = image_current;
         }
     }
+    mem_free(&text_heights);
 
     bottom = margin;
     for (index = 0; index < total; index++) {
