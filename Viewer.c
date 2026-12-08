@@ -3627,6 +3627,17 @@ static BOOL viewer_close(const HWND hWnd)
 }
 
 /*
+ * viewer_about_callback - About ダイアログのリンククリック処理
+ */
+static HRESULT CALLBACK viewer_about_callback(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, LONG_PTR data)
+{
+	if (msg == TDN_HYPERLINK_CLICKED) {
+		ShellExecute(hWnd, TEXT("open"), (LPCWSTR)lParam, NULL, NULL, SW_SHOWNORMAL);
+	}
+	return S_OK;
+}
+
+/*
  * viewer_proc - ウィンドウのプロシージャ
  */
 static LRESULT CALLBACK viewer_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -4246,11 +4257,12 @@ static LRESULT CALLBACK viewer_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 		case ID_MENUITEM_ABOUT:
 			// バージョン情報
 		{
-			TCHAR var_msg[BUF_SIZE];
+			TCHAR var_msg[512];
 			TCHAR path[MAX_PATH];
 			DWORD size;
-			lstrcpy(var_msg, APP_NAME);
-			GetModuleFileName(NULL, path, sizeof(path));
+			TASKDIALOGCONFIG about = { sizeof(about) };
+			lstrcpy(var_msg, TEXT("CPCP version : "));
+			GetModuleFileName(NULL, path, MAX_PATH);
 			size = GetFileVersionInfoSize(path, NULL);
 			if (size) {
 				VS_FIXEDFILEINFO* FileInfo;
@@ -4259,16 +4271,25 @@ static LRESULT CALLBACK viewer_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 				if (buf != NULL) {
 					GetFileVersionInfo(path, 0, size, buf);
 					VerQueryValue(buf, TEXT("\\"), &FileInfo, &len);
-					wsprintf(var_msg + lstrlen(var_msg), TEXT(" Ver %d.%d.%d"),
+					wsprintf(var_msg + lstrlen(var_msg), TEXT("%d.%d.%d"),
 						HIWORD(FileInfo->dwFileVersionMS),
 						LOWORD(FileInfo->dwFileVersionMS),
 						HIWORD(FileInfo->dwFileVersionLS));
 					mem_free(&buf);
 				}
 			}
-			lstrcat(var_msg, TEXT("\nCopyright (C) 1996-2026 by Ohno Tomoaki. All rights reserved.\n\n")
-				TEXT("WEB SITE: https://www.nakka.com/\nE-MAIL: nakka@nakka.com"));
-			MessageBox(hWnd, var_msg, TEXT("About"), MB_OK | MB_ICONINFORMATION);
+			lstrcat(var_msg, TEXT("\ninspired and forked and improved from CLCL\n")
+				TEXT("Copyright (c) 2024 Ohno Tomoaki (<a href=\"https://github.com/nakkag/CLCL\">MIT License</a>)\n\n")
+				TEXT("E-MAIL: <a href=\"mailto:av9300@gmail.com\">av9300@gmail.com</a>\n")
+				TEXT("HELP: <a href=\"https://github.com/av930/CPCP\">https://github.com/av930/CPCP</a>"));
+			about.hwndParent = hWnd;
+			about.dwFlags = TDF_ENABLE_HYPERLINKS | TDF_POSITION_RELATIVE_TO_WINDOW;
+			about.dwCommonButtons = TDCBF_OK_BUTTON;
+			about.pszWindowTitle = TEXT("About");
+			about.pszMainIcon = TD_INFORMATION_ICON;
+			about.pszContent = var_msg;
+			about.pfCallback = viewer_about_callback;
+			TaskDialogIndirect(&about, NULL, NULL, NULL);
 		}
 			break;
 

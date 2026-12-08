@@ -6,7 +6,7 @@ ClipMaster는 클립보드에 복사한 내용을 기록하고 다시 붙여넣�
 
 ClipMaster는 Windows 10/11 x64에서 사용할 수 있습니다.
 
-1. [최신 릴리스](https://github.com/av930/CLCLnew/releases/latest)에서 Windows x64 ZIP 파일을 다운로드합니다.
+1. [최신 릴리스](https://github.com/av930/CPCP/releases/latest)에서 Windows x64 ZIP 파일을 다운로드합니다.
 2. ZIP 파일의 내용을 모두 같은 폴더에 압축 해제합니다.
 3. 압축을 푼 폴더에서 `CPCP.exe`를 실행합니다.
 

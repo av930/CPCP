@@ -173,7 +173,7 @@ try {
 	New-Item -Path $temporaryDirectory -ItemType Directory -Force | Out-Null
 	$stageDirectory = Join-Path $temporaryDirectory 'package'
 	New-Item -Path $stageDirectory -ItemType Directory -Force | Out-Null
-	$packageNames = @('CPCP.exe', 'CPCPHook.dll', 'CPCPSet.exe', 'cpcp_app.ini', 'extract_text.ps1', 'remove_enter.ps1', 'LICENSE', 'read.md')
+	$packageNames = @('CPCP.exe', 'CPCPHook.dll', 'CPCPSet.exe', 'cpcp_app.ini', 'extract_text.ps1', 'remove_enter.ps1', 'LICENSE', 'README.md')
 	foreach ($name in $packageNames) {
 		$sourceDirectory = if ($name -in $binaryNames) { $buildDirectory } elseif ($name -in @('extract_text.ps1', 'remove_enter.ps1')) { Join-Path $root 'Installer' } else { $root }
 		$sourcePath = Join-Path $sourceDirectory $name
@@ -220,7 +220,7 @@ The automatic Source code downloads are not executable packages. No x86 binary i
 
 ## Included files
 
-CPCP.exe, CPCPHook.dll, CPCPSet.exe, default cpcp_app.ini, extract_text.ps1, remove_enter.ps1, LICENSE, read.md. No user settings, clipboard history, or debug files are included.
+CPCP.exe, CPCPHook.dll, CPCPSet.exe, default cpcp_app.ini, extract_text.ps1, remove_enter.ps1, LICENSE, README.md. No user settings, clipboard history, or debug files are included.
 
 ## Verification
 
