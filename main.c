@@ -1183,7 +1183,8 @@ static BOOL clipboard_filter_formats(DATA_INFO *item)
 				(StrStrI(format_item->format_name, TEXT("Ole Private")) ||
 				 !lstrcmpi(format_item->format_name, TEXT("DataObject")) ||
 				 StrStrI(format_item->format_name, TEXT("DropEffect")) ||
-				 !lstrcmpi(format_item->format_name, TEXT("OleClipboardPersistOnFlush"))))) payload = TRUE;
+				 !lstrcmpi(format_item->format_name, TEXT("OleClipboardPersistOnFlush")) ||
+				 StrStrI(format_item->format_name, TEXT("Chromium internal source"))))) payload = TRUE;
 			link = &format_item->next;
 		}
 	}

@@ -2924,6 +2924,72 @@ static void viewer_set_paste_target(HWND target)
 	}
 }
 
+/*
+ * viewer_log_hide_on_switch - Diagnostic log for "the viewer shows and vanishes right away" (intermittent).
+ *
+ * Appends one UTF-8 line to %TEMP%\cpcp_hide_diag.log every time the viewer is hidden by hide_tray_on_switch.
+ * Background: after a long CPCP session, tray right-click and the Alt+Space hotkey sometimes showed the viewer for
+ * ~30 ms, then the foreground went back to the previous app (observed: an elevated VS Code) and this handler hid
+ * the viewer. Restarting CPCP cured it, so the cause is state kept inside the CPCP process, not the foreground app.
+ * Prime suspect: a thread-input attachment that was never detached (AttachThreadInput in main.c: _SetForegroundWindow,
+ * get_focus_info/set_focus, menu_attach_begin/end, and viewer_paste_clip). While CPCP's UI thread is attached to
+ * another app's thread, they share one input state and activation snaps back to that app.
+ *
+ * What to read in a log line when it reproduces:
+ *   activator   window that took activation from the viewer (WM_ACTIVATE lParam): class/pid. The same app as the
+ *               previous foreground app means activation was handed straight back.
+ *   foreground  window that is foreground when the viewer is hidden.
+ *   focus       GetFocus() of the CPCP UI thread. It is normally NULL or a CPCP window; a window of another
+ *               process here means CPCP's input queue is still attached to that process (leaked attach).
+ *   active      GetActiveWindow(), same reading as focus.
+ * If focus/active point at another process: audit every AttachThreadInput(..., TRUE) for a path that skips its
+ * FALSE (a nested attach to the same thread pair is detached by the first FALSE). If they are CPCP windows: look
+ * at what else gives foreground back (the elevated-process / foreground-lock side) and consider ignoring a
+ * deactivation that arrives within a few hundred ms of showing the viewer.
+ */
+static void viewer_describe_window(HWND window, TCHAR *out, int length)
+{
+	TCHAR class_name[64] = TEXT("");
+	TCHAR title[48] = TEXT("");
+	DWORD process = 0;
+
+	if (window == NULL || !IsWindow(window)) {
+		wsprintf(out, TEXT("%p(none)"), window);
+		return;
+	}
+	GetClassName(window, class_name, ARRAYSIZE(class_name));
+	GetWindowText(window, title, ARRAYSIZE(title));
+	GetWindowThreadProcessId(window, &process);
+	_snwprintf_s(out, length, _TRUNCATE, TEXT("%p pid=%u %s '%s'"), window, process, class_name, title);
+}
+
+static void viewer_log_hide_on_switch(HWND viewer, HWND activator, HWND foreground)
+{
+	TCHAR path[MAX_PATH], line[1024], activator_text[200], foreground_text[200], focus_text[200], active_text[200];
+	char utf8[3072];
+	SYSTEMTIME now;
+	HANDLE file;
+	DWORD written;
+	int size;
+
+	viewer_describe_window(activator, activator_text, ARRAYSIZE(activator_text));
+	viewer_describe_window(foreground, foreground_text, ARRAYSIZE(foreground_text));
+	viewer_describe_window(GetFocus(), focus_text, ARRAYSIZE(focus_text));
+	viewer_describe_window(GetActiveWindow(), active_text, ARRAYSIZE(active_text));
+	GetLocalTime(&now);
+	_snwprintf_s(line, ARRAYSIZE(line), _TRUNCATE,
+		TEXT("%02d-%02d %02d:%02d:%02d.%03d viewer=%p self_pid=%u | activator=%s | foreground=%s | focus=%s | active=%s\r\n"),
+		now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds,
+		viewer, GetCurrentProcessId(), activator_text, foreground_text, focus_text, active_text);
+	size = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), NULL, NULL);
+	if (size <= 1 || GetTempPath(MAX_PATH, path) == 0) return;
+	lstrcat(path, TEXT("cpcp_hide_diag.log"));
+	file = CreateFile(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (file == INVALID_HANDLE_VALUE) return;
+	WriteFile(file, utf8, size - 1, &written, NULL);
+	CloseHandle(file);
+}
+
 static BOOL viewer_paste_clip(HWND window, DATA_INFO *item, BOOL exact)
 {
 	BOOL copied;
@@ -3723,7 +3789,7 @@ static LRESULT CALLBACK viewer_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 			if (option.config_hide_tray_on_switch != 0 && lParam != 0) {
 				// _SetForegroundWindow attaches to the foreground thread while showing the viewer, which
 				// briefly deactivates it in favour of that window; decide after the show sequence ends.
-				PostMessage(hWnd, WM_VIEWER_HIDE_ON_SWITCH, 0, 0);
+				PostMessage(hWnd, WM_VIEWER_HIDE_ON_SWITCH, 0, lParam);
 			}
 		}
 		break;
@@ -3733,7 +3799,10 @@ static LRESULT CALLBACK viewer_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 			HWND foreground = GetForegroundWindow();
 			DWORD process = 0;
 			if (foreground != NULL) GetWindowThreadProcessId(foreground, &process);
-			if (process != 0 && process != GetCurrentProcessId()) ShowWindow(hWnd, SW_HIDE);
+			if (process != 0 && process != GetCurrentProcessId()) {
+				viewer_log_hide_on_switch(hWnd, (HWND)lParam, foreground);
+				ShowWindow(hWnd, SW_HIDE);
+			}
 		}
 		break;
 

@@ -96,7 +96,14 @@ static TCHAR tile_category(const DATA_INFO *item)
     const int priorities[] = { 0, 2, 3, 4, 6, 5, 1 };
     const TCHAR *letters = TEXT("?TRIFAD");
     const DATA_INFO *format;
+    BOOL has_text = FALSE;
     int category = 0;
+    /* Same rule as tile_preview: a clip with a text format is a text clip; the metafile or bitmap an app adds
+       beside the text (OneNote, Office, ...) is only its rendering and must not make the clip an image. */
+    for (format = item->child; format != NULL; format = format->next) {
+        if (format->format == CF_TEXT || format->format == CF_UNICODETEXT || format->format == CF_OEMTEXT) has_text = TRUE;
+    }
+
     for (format = item->child; format != NULL; format = format->next) {
         const TCHAR *name = format->format_name;
         int candidate = 0;
@@ -130,6 +137,7 @@ static TCHAR tile_category(const DATA_INFO *item)
             else if (!lstrcmpi(name, TEXT("Rich Text Format")) || StrStrI(name, TEXT("text/rtf")) ||
                 StrStrI(name, TEXT("text/html")) || !lstrcmpi(name, TEXT("HTML Format"))) candidate = 2;
         }
+        if (has_text && candidate == 3) continue;
         if (priorities[candidate] > priorities[category]) category = candidate;
     }
     return letters[category];
