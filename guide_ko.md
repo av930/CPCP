@@ -65,13 +65,31 @@ ClipMaster는 Windows 10/11 x64에서 사용할 수 있습니다.
 
 등록된 변환 항목이 있다면 해당 항목을 선택해 변환된 내용을 붙여넣을 수 있습니다.
 
-`Paste handler`의 각 PH 버튼은 `Handler (ps1/cmd/bat/exe)` 칸에 등록된 `.ps1`/`.cmd`/`.bat`/`.exe` 파일(또는 PowerShell 명령)을 숨김 창으로 실행하고 최대 30초까지 기다립니다. `.exe`는 경로 없이 이름만 적으면 PATH에서 찾습니다. 등록한 경로가 실제로 존재하면 그 줄 맨 끝에 폴더 아이콘이 나타나고, 누르면 해당 폴더를 탐색기로 엽니다. 기본으로 PH1은 `extract_text.ps1`(clip의 이미지에서 글자를 읽어 클립보드에 복사), PH2는 `remove_enter.ps1`(clip의 텍스트를 한 줄로 만들어 클립보드에 복사)이 `CPCP.exe`와 같은 폴더의 경로로 채워집니다. PH1·PH2는 삭제할 수 없고, 등록된 handler가 비어 있을 때만 기본값을 채웁니다.
+`Paste handler`의 각 PH 버튼은 `HANDLER(bat,cmd,ps1,exe)` 칸에 등록된 `.ps1`/`.cmd`/`.bat`/`.exe` 파일(또는 PowerShell 명령)을 숨김 창으로 실행하고 최대 30초까지 기다립니다(`.exe`는 창이 보이게 실행). `.exe`는 경로 없이 이름만 적으면 PATH에서 찾습니다. 등록한 경로가 실제로 존재하면 그 줄 맨 끝에 폴더 아이콘이 나타나고, 누르면 해당 폴더를 탐색기로 엽니다. 기본으로 PH1은 `extract_text.ps1 $clip $type`(clip의 이미지에서 글자를 읽어 클립보드에 복사), PH2는 `remove_enter.ps1 $clip $type`(clip의 텍스트를 한 줄로 만들어 클립보드에 복사)이 `CPCP.exe`와 같은 폴더의 경로로 채워집니다. 예전 설정 파일에 스크립트 경로만 적혀 있던 PH1·PH2는 처음 읽을 때 `$clip $type`을 붙여 고칩니다. PH1·PH2는 삭제할 수 없고, 등록된 handler가 비어 있을 때만 기본값을 채웁니다. 표의 열은 `TYPE`, `IF`, `CONDITION`, `TOOL DESCRIPTION`, `HANDLER(bat,cmd,ps1,exe)` 순서입니다.
 
-버튼을 누를 때마다 그 버튼은 가장 최근 clip부터 한 단계씩 오래된 clip을 스크립트에 넘깁니다. 버튼마다 따로 진행하며, ClipMaster가 트레이로 숨겨지면 모든 버튼이 다시 가장 최근 clip부터 시작합니다. 더 오래된 clip이 없으면 안내만 나옵니다. clip은 임시 폴더에 `text.txt`(UTF-8 텍스트)와 `image.png`(이미지)로 풀어 놓고, 스크립트에는 `clip type number` 세 값이 마지막 인자로 추가됩니다(예: `extract_text.ps1 "<임시 폴더>" Image 0`). `clip`은 그 폴더, `type`은 그 행의 type 값, `number`는 해당 type의 clip 중 가장 최근이 0, 그다음이 1입니다. 해당 형식이 없으면 파일이 없습니다. 스크립트가 끝나면 폴더는 지워집니다. 이 호출 형식은 PH1 위쪽에 `usage:`로 표시됩니다.
+PH 행의 설정(`TYPE`, `IF`, `CONDITION`, `TOOL DESCRIPTION`, `HANDLER`)은 `CPCP.exe`와 같은 폴더의 `PasteHandler.json`에 저장됩니다. 설정 탭 `붙여넣기 handler`의 `PastePlus 설정파일`에 전체 경로가 표시되고, 오른쪽 폴더 버튼을 누르면 탐색기에서 그 파일이 선택됩니다. 행 하나는 `{ "type": "Image", "if": "none", "condition": "", "description": "...", "handler": "C:\\...\\extract_text.ps1" }` 형태이고, `handlers` 배열의 순서가 PH1, PH2, PH3… 순서입니다(최대 16개, 최소 3개 행). 문자열 안의 `\`와 `"`는 JSON 규칙대로 `\\`, `\"`로 적어야 합니다. 파일을 직접 편집해 저장하면 PastePlus 탭을 열거나 새 clip이 들어올 때 다시 읽어 화면에 반영합니다. 형식이 올바르지 않으면 이전 설정을 유지하고 상태줄에 알리며, 고칠 때까지 파일을 덮어쓰지 않습니다. 파일이 없으면 기존 `cpcp.ini`의 PH 설정과 PH1·PH2 기본값으로 새로 만듭니다.
+
+버튼을 누를 때마다 그 버튼은 가장 최근 clip부터 한 단계씩 오래된 clip을 handler에 넘깁니다. 버튼마다 따로 진행하며, ClipMaster가 트레이로 숨겨지면 모든 버튼이 다시 가장 최근 clip부터 시작합니다. 더 오래된 clip이 없으면 안내만 나옵니다. 이때 넘어가는 clip은 TYPE과 `IF`/`CONDITION`을 통과한 clip만 대상입니다.
+
+handler에는 **변수로 적은 값만** 전달됩니다. `.ps1`/`.bat`/`.cmd`/`.exe` 파일의 인자와 인라인 PowerShell 명령 안에 아래 변수를 `$이름` 또는 `%이름%`으로 적으면 실행할 때 값으로 바뀌고, 적지 않은 값은 전달되지 않습니다. PH 기능 전체(설정 방법, 변수, 단축키, 예제)는 `CPCP.exe`와 같은 폴더의 `PasteHandler.md`에 따로 정리되어 있고, PastePlus 탭의 `usage:` 줄에 그 파일의 경로가 표시됩니다.
+
+| 변수 | 값 |
+|---|---|
+| `$clip` | 버튼이 가리킨 clip(기본 clip). 임시 폴더에 `text.txt`(UTF-8 텍스트)와 `image.png`(이미지)로 풀어 놓은 그 폴더의 경로이며, 해당 형식이 없으면 파일이 없습니다. 스크립트가 끝나면 폴더는 지워집니다. `$clip`을 적지 않으면 폴더도 만들지 않습니다. |
+| `$type` | 그 행의 TYPE을 소문자로 적은 값: `text`, `image`, `audio`, `html`, `file`, `device`, `all` |
+| `$clip0`, `$clip1`, … | clip의 텍스트(끝의 줄바꿈 제외). `$clip0`은 버튼이 가리킨 clip, `$clip1`은 TYPE과 `CONDITION`을 통과한 그다음 오래된 clip입니다. |
+
+예를 들어 `extract_text.ps1 $clip $type`은 `extract_text.ps1 "C:\...\Temp\ClipMaster\clip_123_0" image`처럼 실행됩니다. 변수가 없는 `remove_enter.ps1`처럼 적으면 인자 없이 실행됩니다. 스크립트는 `param([string]$Clip, [string]$Type)`처럼 받으면 됩니다.
+
+`$clipN`에 해당하는 clip이나 텍스트가 없거나 8000자를 넘으면 실행하지 않고 상태줄에 알려 줍니다. 필요한 clip만 읽으므로 부하는 거의 없습니다. 공백이 있는 값에는 따옴표가 자동으로 붙고(직접 `"$clip0"`처럼 감싸도 됩니다), 인라인 PowerShell에서는 변수가 문자열 변수로 정의되어 clip 내용이 명령으로 실행되지 않으며(`%이름%`은 `${이름}`으로 바뀝니다) 확장자 없이 `explorer /e, /n, $clip0`처럼 적으면 PowerShell 규칙(쉼표는 인자 구분)을 따릅니다. `.bat`/`.cmd`는 cmd가 해석하는 문자(`"` `&` `|` `<` `>` `^` `%` `!`, 줄바꿈)가 `$clipN`에 들어 있으면 실행하지 않고 알려 줍니다. 예: `explorer.exe /e, /n, $clip0`은 `"C:\Windows\explorer.exe" /e, /n, "Y:\My Folder"`처럼 실행됩니다.
+
+PH 버튼은 키보드로도 누를 수 있습니다. 설정 탭 `붙여넣기 handler`의 `PastePlus 단축키 (F1,F2,F3, .. F9까지 자동맵핑)` 칸에 prefix를 입력하면 `prefix+F1`이 PH1, `prefix+F2`가 PH2, … `prefix+F9`가 PH9 버튼을 누른 것과 같습니다. 현재 정의된 PH 행까지만 맵핑되고(PH3까지 있으면 F1~F3), 단축키를 누르면 ClipMaster가 PastePlus 탭으로 열린 뒤 그 handler가 실행됩니다. 기본 prefix는 `Win`(Windows 키)이라 `Win+F1`이 PH1입니다. prefix 칸에는 modifier만 입력됩니다. 칸을 선택한 채 `Ctrl+Shift+F1`을 누르면 `Ctrl+Shift`만 남고, `Backspace`/`Delete`를 누르면 비워져 단축키가 꺼집니다. `Ctrl`, `Alt`, `Shift`, `Win`, `CapsLock`을 조합할 수 있고, `설정 저장`을 눌러야 적용됩니다. 이 값은 `PasteHandler.json` 맨 위의 `"hotkey_prefix": "Win"`으로 함께 저장되며, 파일에 이 항목이 없으면 `Win`으로 간주합니다.
 
 각 행의 `type` 드롭다운(Text, Image, Audio, HTML, File, Device, All)은 그 PH 버튼이 어떤 clip만 대상으로 하는지 정합니다. 선택한 type의 형식을 하나라도 가진 clip만 최신 순으로 찾아 넘기고, `All`은 모든 clip을 대상으로 합니다. 기본값은 PH1 Image, PH2 Text, 그 외 행 All입니다. Device는 팔레트·펜 데이터·소유자 표시·개인용 형식 같은 장치/소유자 전용 clipboard 형식을 말합니다.
 
-끝나면 상태줄에 `<경로>가 실행되었습니다. success|failed (exit code N)`, 사용한 clip 번호와 시각, 스크립트의 출력 log를 표시하고, 성공이면 `result` 칸에 가장 최근 텍스트 clip을 표시합니다.
+`IF` 드롭다운(none, regexp)과 `CONDITION` 입력칸은 type 다음 조건입니다. `CONDITION`은 `IF` 값과 상관없이 항상 편집할 수 있지만, `none`이면 적어 둔 내용은 무시되고 type만으로 clip을 고릅니다. `regexp`이면 `CONDITION`에 적은 정규식(ECMAScript 문법, 대소문자 구분)이 clip의 텍스트와 일치하는 clip만 대상으로 합니다. 일치 여부는 텍스트 안에서 검색하며(`regex_search`), 끝의 줄바꿈은 무시하고, 텍스트가 없는 clip은 일치하지 않습니다. 예를 들어 `^Y:\\[^:*?"'<>|$&;!#\x00-\x1f]*$`는 `Y:\`로 시작하고 중간에 `:*?"'<>|$&;!#`나 제어문자가 없는 경로 텍스트만 통과시킵니다. 조건이 비어 있거나 정규식이 올바르지 않으면 handler를 실행하지 않고 상태줄에 알려 줍니다. 조건에 맞는 clip이 더 없으면 `더 오래된 ... clip(조건 일치)이 없습니다.`라고 표시됩니다. `number`와 `clip N of M`의 N, M은 type과 조건을 모두 통과한 clip 기준입니다.
+
+끝나면 상태줄에 `<경로>가 실행되었습니다. success|failed (exit code N)`, 사용한 clip 번호와 시각, 실제로 실행한 명령줄(`$clipN`이 clip 텍스트로 바뀐 상태, `command:`), 스크립트의 출력 log를 표시합니다. 종료 코드가 0이 아니면 failed이며 예외는 없습니다(`explorer.exe`는 창을 열고도 1을 돌려주므로 PH3 같은 탐색기 handler는 failed로 표시될 수 있습니다). `.exe` handler의 창은 보이게 열리고, `.bat`/`.cmd`/`.ps1`과 인라인 PowerShell은 숨겨서 실행합니다. 성공이면 `result` 칸에 가장 최근 텍스트 clip을 표시합니다.
 
 ### Symbols
 

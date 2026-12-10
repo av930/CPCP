@@ -197,6 +197,7 @@
     <ClCompile Include="ClipSample.c" />
     <ClCompile Include="ClipEdit.c" />
     <ClCompile Include="ClipHandler.c" />
+    <ClCompile Include="PasteHandler.c" />
     <ClCompile Include="PastePlus.cpp">
       <LanguageStandard>stdcpp17</LanguageStandard>
       <AdditionalIncludeDirectories>$(WindowsSdkDir)Include\$(WindowsTargetPlatformVersion)\cppwinrt;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -235,6 +236,7 @@
     <ClInclude Include="ClipEdit.h" />
     <ClInclude Include="ClipHandler.h" />
     <ClInclude Include="PastePlus.h" />
+    <ClInclude Include="PasteHandler.h" />
     <ClInclude Include="WinClipHistory.h" />
     <ClInclude Include="Hotkey.h" />
     <ClInclude Include="Config.h" />
@@ -300,8 +302,8 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
-  <!-- PastePlus PH1 and PH2 run these scripts from the folder of CPCP.exe, as an installed copy does. -->
+  <!-- PastePlus PH1 and PH2 run these scripts from the folder of CPCP.exe, as an installed copy does; PasteHandler.md is the guide its usage line points at. -->
   <Target Name="CopyPasteHandlerScripts" AfterTargets="Build">
-    <Copy SourceFiles="$(MSBuildProjectDirectory)\Installer\extract_text.ps1;$(MSBuildProjectDirectory)\Installer\remove_enter.ps1" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\Installer\extract_text.ps1;$(MSBuildProjectDirectory)\Installer\remove_enter.ps1;$(MSBuildProjectDirectory)\PasteHandler.md" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
 </Project>

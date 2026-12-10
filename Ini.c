@@ -19,6 +19,7 @@
 #include "Data.h"
 #include "Profile.h"
 #include "Ini.h"
+#include "PasteHandler.h"
 #include "Message.h"
 #include "File.h"
 #include "Menu.h"
@@ -238,8 +239,24 @@ BOOL ini_get_option(TCHAR *err_str)
 		wsprintf(section, TEXT("paste_handler_%d"), i + 1);
 		profile_get_string(section, TEXT("formats"), TEXT(""), option.config_handlers[i].formats, 128, ini_path);
 		profile_get_string(section, TEXT("type"), TEXT(""), option.config_handlers[i].type, 16, ini_path);
+		profile_get_string(section, TEXT("if"), TEXT(""), option.config_handlers[i].if_type, 16, ini_path);
+		profile_get_string(section, TEXT("condition"), TEXT(""), option.config_handlers[i].condition, 256, ini_path);
 		profile_get_string(section, TEXT("pattern"), TEXT(""), option.config_handlers[i].pattern, 256, ini_path);
 		profile_get_string(section, TEXT("script"), TEXT(""), option.config_handlers[i].script, 2048, ini_path);
+	}
+	// The paste handler rows are kept in PasteHandler.json; the ini rows above only feed its first creation.
+	lstrcpy(option.config_hotkey_phprefix, PASTEHANDLER_DEFAULT_PREFIX);
+	switch (pastehandler_load(&option)) {
+	case PASTEHANDLER_LOAD_OK:
+		break;
+	case PASTEHANDLER_LOAD_MISSING:
+		pastehandler_defaults(&option);
+		pastehandler_save(&option);
+		break;
+	default:
+		// not valid JSON: the file stays as it is until the user fixes it
+		pastehandler_defaults(&option);
+		break;
 	}
 
 	// data
@@ -894,15 +911,6 @@ BOOL ini_put_option(void)
 	profile_write_int(TEXT("config"), TEXT("exclude_text"), option.config_exclude_text, ini_path);
 	profile_write_int(TEXT("config"), TEXT("force_unicode"), option.config_force_unicode, ini_path);
 	profile_write_int(TEXT("config"), TEXT("clear_history_boot"), option.config_clear_history_boot, ini_path);
-	profile_write_int(TEXT("config"), TEXT("handler_count"), option.config_handler_count, ini_path);
-	for (i = 0; i < 16; i++) {
-		TCHAR section[32];
-		wsprintf(section, TEXT("paste_handler_%d"), i + 1);
-		profile_write_string(section, TEXT("formats"), option.config_handlers[i].formats, ini_path);
-		profile_write_string(section, TEXT("type"), option.config_handlers[i].type, ini_path);
-		profile_write_string(section, TEXT("pattern"), option.config_handlers[i].pattern, ini_path);
-		profile_write_string(section, TEXT("script"), option.config_handlers[i].script, ini_path);
-	}
 
 	// data
 	profile_write_string(TEXT("data"), TEXT("date_format"), option.data_date_format, ini_path);
@@ -1164,7 +1172,7 @@ BOOL ini_put_option(void)
 
 	BOOL saved = profile_flush(ini_path);
 	profile_free();
-	return saved;
+	return saved && pastehandler_save(&option);
 }
 
 /*

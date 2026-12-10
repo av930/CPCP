@@ -4,6 +4,7 @@
 #include <tchar.h>
 #include "General.h"
 #include "Ini.h"
+#include "PasteHandler.h"
 #include "Config.h"
 #include "History.h"
 #include "Viewer.h"
@@ -38,6 +39,7 @@ void cm_config_defaults(OPTION_INFO *settings)
     lstrcpy(settings->config_hotkey_pasteplus, TEXT("CapsLock+V"));
     lstrcpy(settings->config_hotkey_paste, TEXT("Ctrl+V"));
     lstrcpy(settings->config_hotkey_pastenext, TEXT("Ctrl+B"));
+    lstrcpy(settings->config_hotkey_phprefix, PASTEHANDLER_DEFAULT_PREFIX);
     settings->config_exclude_text = 0;
     settings->config_exclude_richtext = 0;
     settings->config_exclude_image = 0;
@@ -50,6 +52,7 @@ void cm_config_defaults(OPTION_INFO *settings)
     settings->config_hide_tray_on_switch = 1;
     settings->config_handler_count = 3;
     ZeroMemory(settings->config_handlers, sizeof(settings->config_handlers));
+    pastehandler_defaults(settings);
     settings->config_handler_special[0] = 0;
     settings->config_handler_image[0] = 0;
     settings->config_handler_unicode[0] = 0;

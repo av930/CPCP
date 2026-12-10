@@ -38,6 +38,8 @@
 #define WM_VIEWER_PREPARE_HISTORY        (WM_APP + 1124)
 /* Posted on deactivation; hides the viewer only if another process still holds the foreground. */
 #define WM_VIEWER_HIDE_ON_SWITCH         (WM_APP + 1125)
+/* wParam = row (0 = PH1): presses that PH button of the PastePlus tab (the PastePlus prefix + F1..F9). */
+#define WM_VIEWER_RUN_HANDLER            (WM_APP + 1126)
 
 /* Struct */
 

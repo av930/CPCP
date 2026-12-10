@@ -1,13 +1,17 @@
 # PastePlus handler: reads the text in the clip image and copies it to the clipboard.
-# Usage: extract_text.ps1 <clip> <type> <number> (the three parameters are added by ClipMaster)
-#   clip   folder holding the clip as files: image.png when the clip has an image
-#   type   Text | Image | Audio | HTML | File | Device | All (the type chosen for the PH row)
-#   number 0 for the newest clip of that type, 1 for the next older one, ...
-param([string]$ClipDir, [string]$Type, [int]$Number)
+# Usage: extract_text.ps1 $clip $type   (ClipMaster replaces the two variables before it starts the script;
+#        a parameter is passed only when the PH handler text contains its variable)
+#   $clip  folder holding the clip as files: image.png when the clip has an image
+#   $type  text | image | audio | html | file | device | all (the type chosen for the PH row)
+param([string]$Clip, [string]$Type)
 $ErrorActionPreference = 'Stop'
-$image = Join-Path $ClipDir 'image.png'
+if (-not $Clip) {
+    Write-Output 'No clip folder. Register this handler as: extract_text.ps1 $clip $type'
+    exit 1
+}
+$image = Join-Path $Clip 'image.png'
 if (-not (Test-Path -LiteralPath $image)) {
-    Write-Output "Clip $Number ($Type) has no image."
+    Write-Output "The $Type clip has no image."
     exit 1
 }
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -50,8 +54,8 @@ $text = [regex]::Replace($encoding.GetString($encoding.GetBytes($recognized)), '
 $removed = $recognized.Length - $text.Length
 
 if ([string]::IsNullOrWhiteSpace($text)) {
-    Write-Output "No recognizable text was found in the image of clip $Number ($Type)."
+    Write-Output "No recognizable text was found in the image of the $Type clip."
     exit 1
 }
 Set-Clipboard -Value $text
-Write-Output "Text of clip $Number ($Type) was extracted and copied to the clipboard ($removed unrecognized characters removed)."
+Write-Output "Text of the $Type clip was extracted and copied to the clipboard ($removed unrecognized characters removed)."

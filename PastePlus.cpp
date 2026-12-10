@@ -3,6 +3,7 @@
 #undef _INC_OLE
 #include <commctrl.h>
 #include <commdlg.h>
+#include <richedit.h>
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <tchar.h>
@@ -11,6 +12,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <regex>
+#include <map>
 #include <new>
 #include <wrl/client.h>
 extern "C" {
@@ -25,6 +28,7 @@ extern "C" {
 extern OPTION_INFO option;
 }
 #include "PastePlus.h"
+#include "PasteHandler.h"
 #pragma comment(lib, "Crypt32.lib")
 #pragma comment(lib, "delayimp.lib")
 #pragma comment(lib, "windowscodecs.lib")
@@ -59,13 +63,18 @@ struct PastePane {
     int handler_count = 3;                  /* visible rows of the paste handler editor */
     HWND handler_title = nullptr;
     HWND info_title = nullptr;              /* "Current Clip Info" heading above the captured clip information */
-    HWND handler_header[3] = {};
+    HWND handler_hint = nullptr;            /* blue one-line hint under the "Paste Handler" heading */
+    HWND info_hint = nullptr;               /* blue one-line hint under the "Current Clip Info" heading */
+    HFONT hint_font = nullptr;              /* bold font of the two blue hints */
+    HWND handler_header[5] = {};
     HWND handler_type[16] = {};             /* clip type dropdowns: only clips of this type are handed to the script */
+    HWND handler_if[16] = {};               /* IF dropdowns: none / regexp */
+    HWND handler_condition[16] = {};        /* CONDITION edits: regexp the clip text must match when IF is regexp */
     HWND handler_run[16] = {};              /* PH1..PH16 buttons that start the registered script */
     HWND handler_edit[32] = {};             /* row * 2 + column: tool, CMD/PowerShell handler */
     HWND handler_delete[16] = {};           /* x buttons that remove their row */
     HWND handler_add = nullptr;             /* + button that appends a row */
-    HWND handler_call = nullptr;            /* label with the call PH1 makes: script path and every parameter */
+    HWND handler_call = nullptr;            /* "usage:" label: where the guide (PasteHandler.md) is */
     HWND handler_folder[16] = {};           /* icon buttons that open the folder of the registered path */
     bool handler_folder_ok[16] = {};        /* the path of the row exists, so its folder button is shown */
 };
@@ -108,6 +117,7 @@ static bool format_is_ocr_image(DATA_INFO *format);
 static bool image_to_pixels(DATA_INFO *format, std::vector<BYTE> &pixels, UINT &width, UINT &height);
 static bool write_png(const wchar_t *path, DATA_INFO *image);
 static HBITMAP create_image_preview(DATA_INFO *format, UINT max_width, UINT max_height);
+static bool clip_text(DATA_INFO *clip, std::wstring &text);
 
 static int pane_scale(HWND window, int value) { return MulDiv(value, GetDpiForWindow(window), 96); }
 
@@ -344,7 +354,7 @@ static std::wstring format_text(DATA_INFO *format, const std::vector<BYTE> *cach
 static std::wstring quote_ps(const wchar_t *text)
 {
     std::wstring result = L"'";
-    for (; *text; text++) { result += *text; if (*text == L'\'') result += L'\''; }
+    for (; *text; text++) { result += *text; if (*text == L'\'' || (*text >= 0x2018 && *text <= 0x201B)) result += *text; }   /* PowerShell also reads curly quotes as quotes */
     return result + L"'";
 }
 
@@ -369,6 +379,7 @@ struct HandlerRun {
     DATA_INFO *image = nullptr;
     DWORD exit_code = 0;
     bool started = false, timed_out = false;
+    bool visible = false;                   /* an .exe may open its own window (explorer.exe); scripts run hidden */
     HandlerRun() = default;
     HandlerRun(const HandlerRun &) = delete;
     HandlerRun &operator=(const HandlerRun &) = delete;
@@ -394,9 +405,120 @@ static void handler_split(const wchar_t *script, std::wstring &text, std::wstrin
     }
 }
 
-/* Prepares a registered .bat/.cmd/.ps1 file (optionally with arguments); any other text is an inline
-   Windows PowerShell command. `target` is the file path (or the inline text) shown to the user. */
-static bool handler_prepare(const wchar_t *script, HandlerRun &run)
+/* A variable in a direct command (the arguments of a script or .exe, or an inline PowerShell command), written $name
+   or %name%:
+     $clipN  text of the N-th clip: 0 is the clip the PH button reached, 1 the next older one that passes type and condition
+     $clip   the clip the button reached, as a folder holding text.txt / image.png
+     $type   the type of the PH row in lower case (text, image, audio, html, file, device, all)
+   Nothing is passed to a handler unless it is written that way. */
+enum { REF_CLIP = -1, REF_TYPE = -2 };   /* ClipRef::index of $clip and $type; $clipN uses N */
+struct ClipRef { size_t begin, end; int index; };
+
+static std::vector<ClipRef> handler_clip_refs(const std::wstring &text)
+{
+    std::vector<ClipRef> refs;
+    for (size_t at = 0; at + 1 < text.size(); at++) {
+        bool percent = text[at] == L'%';
+        if (!percent && text[at] != L'$') continue;
+        size_t end = at + 1;
+        while (end < text.size() && (iswalnum(text[end]) || text[end] == L'_')) end++;   /* $clip0x is another variable */
+        if (percent && (end >= text.size() || text[end] != L'%')) continue;
+        std::wstring name = text.substr(at + 1, end - at - 1);
+        int index;
+        if (!_wcsicmp(name.c_str(), L"clip")) index = REF_CLIP;
+        else if (!_wcsicmp(name.c_str(), L"type")) index = REF_TYPE;
+        else if (name.size() > 4 && name.size() <= 6 && !_wcsnicmp(name.c_str(), L"clip", 4) &&
+            name.find_first_not_of(L"0123456789", 4) == std::wstring::npos) index = _wtoi(name.c_str() + 4);
+        else continue;
+        if (percent) end++;
+        refs.push_back({ at, end, index });
+        at = end - 1;
+    }
+    return refs;
+}
+
+/* Fetches the text (trailing line breaks removed) of every clip the placeholders name; clips[first] is the clip the button reached. */
+static bool handler_clip_values(const std::vector<ClipRef> &refs, const std::vector<DATA_INFO *> &clips, size_t first,
+    std::map<int, std::wstring> &values, std::wstring &error)
+{
+    for (const ClipRef &ref : refs) {
+        if (ref.index < 0 || values.count(ref.index)) continue;
+        std::wstring text;
+        if (first + ref.index >= clips.size() || !clip_text(clips[first + ref.index], text)) {
+            error = L"$clip" + std::to_wstring(ref.index) + L"\uC5D0 \uD574\uB2F9\uD558\uB294 text clip\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.";
+            return false;
+        }
+        while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n')) text.pop_back();
+        if (text.size() > 8000) {   /* it has to fit in the 32767-character command line */
+            error = L"$clip" + std::to_wstring(ref.index) + L"\uAC00 8000\uC790\uB97C \uB118\uC2B5\uB2C8\uB2E4.";
+            return false;
+        }
+        values[ref.index] = text;
+    }
+    return true;
+}
+
+/* Appends `value` as one command-line argument (CommandLineToArgvW rules). Inside quotes the user typed only the
+   quote characters are escaped; `closing` tells that the user's closing quote follows right after the value. */
+static void handler_append_argument(std::wstring &out, const std::wstring &value, bool in_quotes, bool closing)
+{
+    bool quote = !in_quotes && (value.empty() || value.find_first_of(L" \t\r\n\"") != std::wstring::npos);
+    if (quote) out += L'"';
+    size_t backslashes = 0;
+    for (wchar_t character : value) {
+        if (character == L'\\') { backslashes++; continue; }
+        out.append(character == L'"' ? backslashes * 2 + 1 : backslashes, L'\\');
+        backslashes = 0;
+        out += character;
+    }
+    out.append(quote || closing ? backslashes * 2 : backslashes, L'\\');
+    if (quote) out += L'"';
+}
+
+/* Arguments of an .exe with every placeholder replaced by its clip text, quoted so that it stays one argument. */
+static std::wstring handler_expand_arguments(const std::wstring &text, const std::vector<ClipRef> &refs,
+    const std::map<int, std::wstring> &values)
+{
+    std::wstring result;
+    size_t from = 0, quotes = 0;   /* quotes: double quotes of `text` before `from` */
+    for (const ClipRef &ref : refs) {
+        result.append(text, from, ref.begin - from);
+        for (size_t index = from; index < ref.begin; index++) if (text[index] == L'"') quotes++;
+        handler_append_argument(result, values.at(ref.index), (quotes & 1) != 0, ref.end < text.size() && text[ref.end] == L'"');
+        from = ref.end;
+    }
+    result.append(text, from, std::wstring::npos);
+    return result;
+}
+
+/* The PowerShell variable a reference stands for: $clipN, $clip or $type. */
+static std::wstring handler_ref_name(int index)
+{
+    return index == REF_CLIP ? L"clip" : index == REF_TYPE ? L"type" : L"clip" + std::to_wstring(index);
+}
+
+/* An inline PowerShell command: each referenced variable is defined first (a single-quoted literal, so the
+   clip text is never run), and %name% is rewritten to ${name}. */
+static std::wstring handler_inline_command(const std::wstring &text, const std::vector<ClipRef> &refs,
+    const std::map<int, std::wstring> &values)
+{
+    std::wstring result;
+    for (const auto &value : values) result += L"$" + handler_ref_name(value.first) + L"=" + quote_ps(value.second.c_str()) + L";";
+    size_t from = 0;
+    for (const ClipRef &ref : refs) {
+        if (text[ref.begin] != L'%') continue;
+        result.append(text, from, ref.begin - from);
+        result += L"${" + handler_ref_name(ref.index) + L"}";
+        from = ref.end;
+    }
+    result.append(text, from, std::wstring::npos);
+    return result;
+}
+
+/* Prepares a registered .bat/.cmd/.ps1/.exe file (optionally with arguments); any other text is an inline
+   Windows PowerShell command. `target` is the file path (or the inline text) shown to the user.
+   $clipN / $clip / $type (or %name%) in the arguments, or in the inline command, are replaced; clips[first + N] is $clipN. */
+static bool handler_prepare(const wchar_t *script, HandlerRun &run, const std::vector<DATA_INFO *> &clips, size_t first)
 {
     std::wstring text, path, arguments;
     handler_split(script, text, path, arguments);
@@ -404,6 +526,13 @@ static bool handler_prepare(const wchar_t *script, HandlerRun &run)
     bool batch = !_wcsicmp(extension, L".bat") || !_wcsicmp(extension, L".cmd");
     bool program = !_wcsicmp(extension, L".exe");
     bool file = batch || program || !_wcsicmp(extension, L".ps1");
+    if (program && !_wcsicmp(PathFindFileName(path.c_str()), L"explorer.exe")) {
+        /* This is a 32-bit build, so "System32\explorer.exe" is redirected to the 32-bit SysWOW64 copy, which fails
+           here. The shell itself lives in the Windows folder, not in System32. */
+        wchar_t windows[MAX_PATH];
+        GetWindowsDirectory(windows, ARRAYSIZE(windows));
+        path = std::wstring(windows) + L"\\explorer.exe";
+    }
     bool exists = PathFileExists(path.c_str()) != FALSE;
     wchar_t found[MAX_PATH];
     if (program && !exists && !StrPBrk(path.c_str(), L"\\/:") &&
@@ -416,23 +545,44 @@ static bool handler_prepare(const wchar_t *script, HandlerRun &run)
             L"\uC2A4\uD06C\uB9BD\uD2B8 \uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ") + path;
         return false;
     }
-    std::wstring clip_arguments;   /* the clip handed to a script file: <folder> <type> <number>; number is 0 for the first clip */
-    if (file && !run.clip_dir.empty())
-        clip_arguments = L" \"" + run.clip_dir + L"\" " + run.type + L" " + std::to_wstring(run.number - 1);
+    const std::wstring direct = file ? arguments : text;   /* where variables apply */
+    std::vector<ClipRef> refs = handler_clip_refs(direct);
+    std::map<int, std::wstring> values;
+    if (!refs.empty() && !handler_clip_values(refs, clips, first, values, run.error)) return false;
+    bool folder = false;
+    for (const ClipRef &ref : refs) {
+        if (ref.index == REF_CLIP) folder = true;
+        else if (batch && ref.index >= 0 && values[ref.index].find_first_of(L"\"&|<>^%!\r\n") != std::wstring::npos) {
+            /* cmd would run or expand such text instead of passing it */
+            run.error = L"$clip" + std::to_wstring(ref.index) + L"\uC5D0 cmd\uC5D0\uC11C \uC4F8 \uC218 \uC5C6\uB294 \uBB38\uC790(\" & | < > ^ % !)\uAC00 \uC788\uC2B5\uB2C8\uB2E4.";
+            return false;
+        }
+    }
+    if (!folder) run.clip_dir.clear();   /* the clip is written to files only for $clip */
+    for (const ClipRef &ref : refs) {
+        if (ref.index == REF_CLIP) values[REF_CLIP] = run.clip_dir;
+        else if (ref.index == REF_TYPE) {
+            std::wstring type = run.type;
+            CharLowerBuff(&type[0], static_cast<DWORD>(type.size()));
+            values[REF_TYPE] = type;
+        }
+    }
+    if (file && !refs.empty()) arguments = handler_expand_arguments(arguments, refs, values);
     wchar_t system[MAX_PATH];
     GetSystemDirectory(system, ARRAYSIZE(system));
     if (batch) {
         run.executable = std::wstring(system) + L"\\cmd.exe";
-        run.command = L"\"" + run.executable + L"\" /d /c \"\"" + path + L"\"" + arguments + clip_arguments + L"\"";
+        run.command = L"\"" + run.executable + L"\" /d /c \"\"" + path + L"\"" + arguments + L"\"";
     } else if (program) {
         run.executable = path;
-        run.command = L"\"" + path + L"\"" + arguments + clip_arguments;
+        run.command = L"\"" + path + L"\"" + arguments;
     } else {
         run.executable = std::wstring(system) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
         run.command = L"\"" + run.executable + L"\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass ";
-        if (file) run.command += L"-File \"" + path + L"\"" + arguments + clip_arguments;
-        else run.command += L"-EncodedCommand " + encode_powershell(text);
+        if (file) run.command += L"-File \"" + path + L"\"" + arguments;
+        else run.command += L"-EncodedCommand " + encode_powershell(refs.empty() ? text : handler_inline_command(text, refs, values));
     }
+    if (run.command.size() > 32000) { run.error = L"\uBA85\uB839\uC904\uC774 \uB108\uBB34 \uAE41\uB2C8\uB2E4."; return false; }
     if (file && exists) {
         wchar_t directory[MAX_PATH];
         lstrcpyn(directory, path.c_str(), ARRAYSIZE(directory));
@@ -440,38 +590,61 @@ static bool handler_prepare(const wchar_t *script, HandlerRun &run)
         run.directory = directory;
     }
     run.target = file ? path : text;
+    run.visible = program;
     return true;
 }
 
-/* The call a PH button makes for `script`, as shown in the label: the script path (without the viewer's own folder),
-   the arguments typed after it, then the three parameters the viewer appends. Inline PowerShell gets none. */
-static std::wstring handler_call_text(const wchar_t *script)
+static std::wstring handler_guide_path()
 {
-    std::wstring text, path, arguments;
-    handler_split(script, text, path, arguments);
-    if (path.empty()) return L"";
-    const wchar_t *extension = PathFindExtension(path.c_str());
-    if (_wcsicmp(extension, L".bat") && _wcsicmp(extension, L".cmd") && _wcsicmp(extension, L".ps1") && _wcsicmp(extension, L".exe"))
-        return L"inline PowerShell (no parameters)";
     wchar_t folder[MAX_PATH];
     GetModuleFileName(nullptr, folder, ARRAYSIZE(folder));
     PathRemoveFileSpec(folder);
-    size_t length = lstrlen(folder);
-    if (length && path.size() > length && path[length] == L'\\' && !_wcsnicmp(path.c_str(), folder, length)) path.erase(0, length + 1);
-    return path + arguments + L" clip type number";
+    return std::wstring(folder) + L"\\PasteHandler.md";
 }
 
-/* Shows the call PH1 makes (its script is editable, so this follows the text box). */
+/* file:///D:/folder/PasteHandler.md (a UNC path becomes file://server/share/...); blanks, % and # are escaped. */
+static std::wstring file_url(const std::wstring &path)
+{
+    std::wstring url = path.compare(0, 2, L"\\\\") == 0 ? L"file:" : L"file:///";
+    for (wchar_t character : path) {
+        if (character == L'\\') url += L'/';
+        else if (character == L' ') url += L"%20";
+        else if (character == L'%') url += L"%25";
+        else if (character == L'#') url += L"%23";
+        else url += character;
+    }
+    return url;
+}
+
+/* Opens the guide with the program registered for .md; where none is, in Notepad rather than the "choose an app" dialog. */
+static void open_guide(HWND owner)
+{
+    std::wstring path = handler_guide_path();
+    wchar_t program[MAX_PATH];
+    DWORD size = ARRAYSIZE(program);
+    if (SUCCEEDED(AssocQueryString(ASSOCF_NOTRUNCATE | ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, L".md", L"open", program, &size)))
+        ShellExecute(owner, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    else ShellExecute(owner, L"open", L"notepad.exe", (L"\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+/* The usage label does not describe the call any more; it points at the guide next to CPCP.exe, as a link that opens it. */
 static void pane_update_call(PastePane *pane)
 {
-    if (!pane->handler_call) return;
-    wchar_t script[2048];
-    GetWindowText(pane->handler_edit[1], script, ARRAYSIZE(script));
-    std::wstring call = handler_call_text(script);
-    std::wstring text = call.empty() ? L"" : L"usage: " + call;
-    if (!call.empty() && call.compare(0, 6, L"inline"))
-        text += L"\r\nclip = folder(text.txt/ image.png),  type= Text| Image| Audio| HTML| File| Device| All,  from newest clip number=0,1,2,...";
-    SetWindowText(pane->handler_call, text.c_str());
+    HWND label = pane->handler_call;
+    if (!label) return;
+    std::wstring url = file_url(handler_guide_path());
+    std::wstring head = L"usage: \uC790\uC138\uD55C \uC0AC\uC6A9\uBC95\uACFC \uBCC0\uC218 \uBAA9\uB85D\uC740 ";
+    SetWindowText(label, (head + url + L" \uD30C\uC77C\uC744 \uCC38\uACE0\uD558\uC138\uC694.").c_str());
+    CHARRANGE link = { static_cast<LONG>(head.size()), static_cast<LONG>(head.size() + url.size()) };
+    SendMessage(label, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&link));
+    CHARFORMAT2 format = {};
+    format.cbSize = sizeof(format);
+    format.dwMask = CFM_LINK | CFM_UNDERLINE | CFM_COLOR;
+    format.dwEffects = CFE_LINK | CFE_UNDERLINE;
+    format.crTextColor = dark_mode_is_dark() ? RGB(110, 170, 255) : RGB(0, 90, 200);
+    SendMessage(label, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&format));
+    CHARRANGE none = { 0, 0 };
+    SendMessage(label, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&none));
 }
 
 /* Whether the PH script of `row` is an existing path; only then its folder button is shown. */
@@ -554,7 +727,7 @@ static void handler_worker(HWND window, HandlerRun *run)
     HANDLE input = CreateFile(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0, nullptr);
     STARTUPINFO startup = { sizeof(startup) };
     startup.dwFlags = STARTF_USESHOWWINDOW;
-    startup.wShowWindow = SW_HIDE;
+    startup.wShowWindow = run->visible ? SW_SHOWNORMAL : SW_HIDE;
     if (log != INVALID_HANDLE_VALUE && input != INVALID_HANDLE_VALUE) {
         startup.dwFlags |= STARTF_USESTDHANDLES;
         startup.hStdInput = input;
@@ -707,11 +880,22 @@ static void pane_clear(PastePane *pane)
     pane->history = nullptr;
 }
 
+static POINT tile_press;   /* where the mouse button went down on a format tile */
+
+/* A click on a format tile pastes that format; dragging over the text of its box selects text instead. */
 static LRESULT CALLBACK format_tile_proc(HWND window, UINT message, WPARAM parameter, LPARAM data,
     UINT_PTR identifier, DWORD_PTR reference)
 {
     UNREFERENCED_PARAMETER(identifier);
+    if (message == WM_LBUTTONDOWN) GetCursorPos(&tile_press);
     if (message == WM_LBUTTONUP) {
+        POINT release;
+        GetCursorPos(&release);
+        bool dragged = abs(release.x - tile_press.x) > GetSystemMetrics(SM_CXDRAG) || abs(release.y - tile_press.y) > GetSystemMetrics(SM_CYDRAG);
+        LRESULT result = DefSubclassProc(window, message, parameter, data);   /* ends the drag selection of the text box */
+        DWORD start = 0, end = 0;
+        SendMessage(window, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+        if (dragged || start != end) return result;
         HWND pane = reinterpret_cast<HWND>(reference);
         HWND tile = GetParent(window);
         return SendMessage(pane, WM_COMMAND, GetDlgCtrlID(tile), 0);
@@ -725,6 +909,15 @@ static HWND pane_control(HWND owner, const wchar_t *type, const wchar_t *text, D
         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style, 0, 0, 0, 0, owner, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
         reinterpret_cast<HINSTANCE>(GetWindowLongPtr(owner, GWLP_HINSTANCE)), nullptr);
     SendMessage(control, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    return control;
+}
+
+/* A read-only multi-line edit that looks like a label (no border) but whose text can be selected and copied. */
+static HWND pane_text_label(HWND owner, const wchar_t *text, DWORD style, int id)
+{
+    HWND control = pane_control(owner, L"EDIT", text, ES_MULTILINE | ES_READONLY | ES_NOHIDESEL | style, id);
+    SetWindowLongPtr(control, GWL_EXSTYLE, GetWindowLongPtr(control, GWL_EXSTYLE) & ~WS_EX_CLIENTEDGE);
+    SetWindowPos(control, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     return control;
 }
 
@@ -781,8 +974,12 @@ static void pane_draw_heading(const DRAWITEMSTRUCT *draw)
     wchar_t caption[64];
     int length = GetWindowText(draw->hwndItem, caption, ARRAYSIZE(caption));
     HFONT font = reinterpret_cast<HFONT>(SendMessage(draw->hwndItem, WM_GETFONT, 0, 0));
+    LOGFONT face = {};
+    GetObject(font ? font : GetStockObject(DEFAULT_GUI_FONT), sizeof(face), &face);
+    face.lfWeight = FW_BOLD;
+    HFONT bold = CreateFontIndirect(&face);
     int saved = SaveDC(draw->hDC);
-    SelectObject(draw->hDC, font ? font : GetStockObject(DEFAULT_GUI_FONT));
+    SelectObject(draw->hDC, bold ? bold : GetStockObject(DEFAULT_GUI_FONT));
     SetBkMode(draw->hDC, TRANSPARENT);
     SetTextColor(draw->hDC, ink);
     RECT area = draw->rcItem;
@@ -797,6 +994,7 @@ static void pane_draw_heading(const DRAWITEMSTRUCT *draw)
     LineTo(draw->hDC, draw->rcItem.right, middle);
     RestoreDC(draw->hDC, saved);
     DeleteObject(pen);
+    if (bold) DeleteObject(bold);
 }
 
 extern "C" BOOL pasteplus_button_draw(const DRAWITEMSTRUCT *draw)
@@ -1135,26 +1333,34 @@ static void pane_layout(HWND window, PastePane *pane)
     int available = max(1, client.right - margin * 2);
     int button_height = pane_scale(window, 36);
     int title_height = pane_scale(window, 24), row_height = pane_scale(window, 32);
-    int field_gap = pane_scale(window, 8), icon_size = pane_scale(window, 26), run_width = pane_scale(window, 96);
+    int field_gap = pane_scale(window, 8), icon_size = pane_scale(window, 26), run_width = pane_scale(window, 87);
     int run_left = margin + icon_size + field_gap;
-    int type_width = pane_scale(window, 110);
+    int type_width = pane_scale(window, 77);
     int type_left = run_left + run_width + field_gap;
-    int tool_left = type_left + type_width + field_gap;
+    int if_left = type_left + type_width + field_gap;
+    int if_width = pane_scale(window, 80);
+    int condition_left = if_left + if_width + field_gap;
+    int condition_width = pane_scale(window, 240);
+    int tool_left = condition_left + condition_width + field_gap;
     int tool_width = max(1, min((available - pane_scale(window, 64)) / 2,
-        available - (tool_left - margin) - field_gap - pane_scale(window, 120)));
+        available - (tool_left - margin) - field_gap - pane_scale(window, 120)) * 7 / 10);
     int script_left = tool_left + tool_width + field_gap;
     int script_width = max(1, margin + available - script_left);
     int script_edit_width = max(1, script_width - icon_size - field_gap);   /* the folder button sits after the path */
     int heading_top = margin - pane->offset;
-    int call_top = heading_top + title_height + pane_scale(window, 4);
+    int hint_height = pane_scale(window, 20);
+    int call_top = heading_top + title_height + pane_scale(window, 4) + hint_height;
     int call_height = pane_scale(window, 36);
     int header_top = call_top + call_height + pane_scale(window, 6);
     int rows_top = header_top + pane_scale(window, 28);
     int add_top = rows_top + pane->handler_count * row_height;
     pane_place(pane->handler_title, margin, heading_top, available, title_height);
+    pane_place(pane->handler_hint, margin, heading_top + title_height + pane_scale(window, 2), available, hint_height);
     pane_place(pane->handler_header[0], type_left, header_top, type_width, pane_scale(window, 24));
-    pane_place(pane->handler_header[1], tool_left, header_top, tool_width, pane_scale(window, 24));
-    pane_place(pane->handler_header[2], script_left, header_top, script_width, pane_scale(window, 24));
+    pane_place(pane->handler_header[1], if_left, header_top, if_width, pane_scale(window, 24));
+    pane_place(pane->handler_header[2], condition_left, header_top, condition_width, pane_scale(window, 24));
+    pane_place(pane->handler_header[3], tool_left, header_top, tool_width, pane_scale(window, 24));
+    pane_place(pane->handler_header[4], script_left, header_top, script_width, pane_scale(window, 24));
     for (int row = 0; row < 16; row++) {
         int top = rows_top + row * row_height;
         int visible = row < pane->handler_count ? SW_SHOW : SW_HIDE;
@@ -1163,11 +1369,16 @@ static void pane_layout(HWND window, PastePane *pane)
         /* the height of a drop-down list box includes its list; the closed field keeps the height set here */
         pane_place(pane->handler_type[row], type_left, top, type_width, pane_scale(window, 200));
         SendMessage(pane->handler_type[row], CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), pane_scale(window, 20));
+        pane_place(pane->handler_if[row], if_left, top, if_width, pane_scale(window, 200));
+        SendMessage(pane->handler_if[row], CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), pane_scale(window, 20));
+        pane_place(pane->handler_condition[row], condition_left, top, condition_width, icon_size);
         pane_place(pane->handler_edit[row * 2], tool_left, top, tool_width, icon_size);
         pane_place(pane->handler_edit[row * 2 + 1], script_left, top, script_edit_width, icon_size);
         ShowWindow(pane->handler_delete[row], visible);
         ShowWindow(pane->handler_run[row], visible);
         ShowWindow(pane->handler_type[row], visible);
+        ShowWindow(pane->handler_if[row], visible);
+        ShowWindow(pane->handler_condition[row], visible);
         ShowWindow(pane->handler_edit[row * 2], visible);
         ShowWindow(pane->handler_edit[row * 2 + 1], visible);
         pane_place(pane->handler_folder[row], script_left + script_edit_width + field_gap, top, icon_size, icon_size);
@@ -1178,14 +1389,15 @@ static void pane_layout(HWND window, PastePane *pane)
     int result_height = button_height;
     int status_top = add_top + result_height + gap;
     int info_title_top = status_top + pane_scale(window, 48) + gap;
-    int information_top = info_title_top + title_height + pane_scale(window, 4);
+    int information_top = info_title_top + title_height + pane_scale(window, 4) + hint_height;
     int tiles_top = information_top + pane_scale(window, 44) + gap;
     pane_place(pane->result_label, run_left, add_top, type_left + type_width - run_left, result_height);
-    pane_place(pane->extracted, tool_left, add_top, max(1, margin + available - tool_left), result_height);
+    pane_place(pane->extracted, if_left, add_top, max(1, margin + available - if_left), result_height);
     pane_place(pane->handler_call, margin, call_top, available, call_height);
     pane_place(pane->status, margin, status_top, available, pane_scale(window, 48));
     pane_place(pane->information, margin, information_top, available, pane_scale(window, 44));
     pane_place(pane->info_title, margin, info_title_top, available, title_height);
+    pane_place(pane->info_hint, margin, info_title_top + title_height + pane_scale(window, 2), available, hint_height);
     for (size_t index = 0; index < pane->tiles.size(); index++) {
         int left = margin + static_cast<int>(index % columns) * (size + gap);
         int top = tiles_top + static_cast<int>(index / columns) * (size + gap);
@@ -1276,6 +1488,21 @@ static int handler_row_type(const PastePane *pane, int row)
     return selected >= 0 && selected < HANDLER_TYPE_COUNT ? static_cast<int>(selected) : HANDLER_TYPE_ALL;
 }
 
+#define HANDLER_IF_NONE 0
+#define HANDLER_IF_REGEXP 1
+static const wchar_t *const handler_ifs[] = { L"none", L"regexp" };
+
+/* Index of a saved IF name; an empty or unknown name means none. */
+static int handler_if_index(const wchar_t *name)
+{
+    return !lstrcmpi(name, handler_ifs[HANDLER_IF_REGEXP]) ? HANDLER_IF_REGEXP : HANDLER_IF_NONE;
+}
+
+static int handler_row_if(const PastePane *pane, int row)
+{
+    return SendMessage(pane->handler_if[row], CB_GETCURSEL, 0, 0) == HANDLER_IF_REGEXP ? HANDLER_IF_REGEXP : HANDLER_IF_NONE;
+}
+
 /* Applies the edited handlers when they differ from the saved ones; called when the viewer hides. */
 static void pane_save_handlers(HWND window, PastePane *pane)
 {
@@ -1289,13 +1516,23 @@ static void pane_save_handlers(HWND window, PastePane *pane)
             GetWindowText(pane->handler_edit[row * 2], handler.formats, ARRAYSIZE(handler.formats));
             GetWindowText(pane->handler_edit[row * 2 + 1], handler.script, ARRAYSIZE(handler.script));
             lstrcpyn(handler.type, handler_types[handler_row_type(pane, row)], ARRAYSIZE(handler.type));
-            *handler.pattern = 0;   /* the condition column was removed */
+            lstrcpyn(handler.if_type, handler_ifs[handler_row_if(pane, row)], ARRAYSIZE(handler.if_type));
+            GetWindowText(pane->handler_condition[row], handler.condition, ARRAYSIZE(handler.condition));
+            *handler.pattern = 0;   /* legacy field, not edited here */
         }
         const auto &saved = option.config_handlers[row];
         if (lstrcmp(handler.formats, saved.formats) || lstrcmp(handler.pattern, saved.pattern) ||
-            lstrcmp(handler.script, saved.script) || lstrcmp(handler.type, saved.type)) changed = true;
+            lstrcmp(handler.script, saved.script) || lstrcmp(handler.type, saved.type) ||
+            lstrcmp(handler.if_type, saved.if_type) || lstrcmp(handler.condition, saved.condition)) changed = true;
     }
     if (changed) SendMessage(GetParent(window), WM_PASTEPLUS_APPLY_HANDLERS, 0, reinterpret_cast<LPARAM>(&candidate));
+}
+
+/* Saves the edited handlers right away (closing the viewer, saving the settings); the same as the save done when the viewer hides. */
+extern "C" void pasteplus_save_handlers(HWND window)
+{
+    PastePane *pane = reinterpret_cast<PastePane *>(GetWindowLongPtr(window, GWLP_USERDATA));
+    if (pane) pane_save_handlers(window, pane);
 }
 
 /* Called when the viewer hides: saves the edited handlers, clears the result/log texts and makes every PH button start from the newest clip again. */
@@ -1322,10 +1559,15 @@ static void pane_delete_handler(HWND window, PastePane *pane, int row)
             SetWindowText(pane->handler_edit[index * 2 + column], text);
         }
         SendMessage(pane->handler_type[index], CB_SETCURSEL, handler_row_type(pane, index + 1), 0);
+        SendMessage(pane->handler_if[index], CB_SETCURSEL, handler_row_if(pane, index + 1), 0);
+        GetWindowText(pane->handler_condition[index + 1], text, ARRAYSIZE(text));
+        SetWindowText(pane->handler_condition[index], text);
     }
     SetWindowText(pane->handler_edit[(pane->handler_count - 1) * 2], L"");
     SetWindowText(pane->handler_edit[(pane->handler_count - 1) * 2 + 1], L"");
     SendMessage(pane->handler_type[pane->handler_count - 1], CB_SETCURSEL, HANDLER_TYPE_ALL, 0);
+    SendMessage(pane->handler_if[pane->handler_count - 1], CB_SETCURSEL, HANDLER_IF_NONE, 0);
+    SetWindowText(pane->handler_condition[pane->handler_count - 1], L"");
     if (pane->handler_count > 3) pane->handler_count--;
     ZeroMemory(pane->clip_used, sizeof(pane->clip_used));
     pane_layout(window, pane);
@@ -1342,6 +1584,17 @@ static bool clip_text(DATA_INFO *clip, std::wstring &text)
     if (!chosen) return false;
     text = format_text(chosen, nullptr, true);
     return !text.empty();
+}
+
+/* Whether the plain text of a clip matches the regexp of an IF regexp row. Trailing line breaks are ignored;
+   a clip without text never matches. */
+static bool clip_matches(DATA_INFO *clip, const std::wregex &condition)
+{
+    std::wstring text;
+    if (!clip_text(clip, text)) return false;
+    while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n')) text.pop_back();
+    try { return std::regex_search(text, condition); }
+    catch (const std::regex_error &) { return false; }   /* too complex for the matcher: no match */
 }
 
 /* Plain text of the newest clip that holds a text format. */
@@ -1370,11 +1623,30 @@ static void pane_run_handler(HWND window, PastePane *pane, int row)
     }
     if (pane->handler_running) { pane_set_status(pane, L"handler\uAC00 \uC2E4\uD589 \uC911\uC785\uB2C8\uB2E4."); return; }
     int type = handler_row_type(pane, row);
+    bool conditional = handler_row_if(pane, row) == HANDLER_IF_REGEXP;
+    std::wregex condition;
+    if (conditional) {
+        wchar_t pattern[256];
+        GetWindowText(pane->handler_condition[row], pattern, ARRAYSIZE(pattern));
+        if (!*pattern) {
+            wsprintf(message, L"PH%d\uC758 CONDITION\uC774 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.", row + 1);
+            pane_set_status(pane, message);
+            return;
+        }
+        try { condition.assign(pattern, std::regex::ECMAScript); }
+        catch (const std::regex_error &) {
+            wsprintf(message, L"PH%d\uC758 CONDITION \uC815\uADDC\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.", row + 1);
+            pane_set_status(pane, message);
+            return;
+        }
+    }
     DATA_INFO *clip = nullptr;
     int number = 0, count = 0;
+    std::vector<DATA_INFO *> matched;   /* the clips that pass type and condition, newest first; $clipN counts on from the one reached */
     for (DATA_INFO *candidate = pane->history; candidate; candidate = candidate->next) {
-        if (candidate->type != TYPE_ITEM || !clip_in_type(candidate, type)) continue;
+        if (candidate->type != TYPE_ITEM || !clip_in_type(candidate, type) || (conditional && !clip_matches(candidate, condition))) continue;
         count++;
+        matched.push_back(candidate);
         if (!clip && (!pane->clip_used[row] || CompareFileTime(&candidate->modified, &pane->clip_cursor[row]) < 0)) {
             clip = candidate;
             number = count;
@@ -1382,7 +1654,7 @@ static void pane_run_handler(HWND window, PastePane *pane, int row)
     }
     if (!clip) {
         std::wstring label = type == HANDLER_TYPE_ALL ? L"" : std::wstring(handler_types[type]) + L" ";
-        pane_set_status(pane, (L"\uB354 \uC624\uB798\uB41C " + label + L"clip\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.").c_str());
+        pane_set_status(pane, (L"\uB354 \uC624\uB798\uB41C " + label + L"clip" + (conditional ? L"(\uC870\uAC74 \uC77C\uCE58)" : L"") + L"\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.").c_str());
         return;
     }
     HandlerRun *run = new(std::nothrow) HandlerRun;
@@ -1398,7 +1670,8 @@ static void pane_run_handler(HWND window, PastePane *pane, int row)
     wchar_t temporary[MAX_PATH];
     GetTempPath(ARRAYSIZE(temporary), temporary);
     run->clip_dir = std::wstring(temporary) + L"ClipMaster\\clip_" + std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(row);
-    if (!handler_prepare(script, *run)) { pane_set_status(pane, run->error.c_str()); delete run; return; }
+    if (!handler_prepare(script, *run, matched, number - 1)) { pane_set_status(pane, run->error.c_str()); delete run; return; }
+    if (run->clip_dir.empty()) { data_free(run->image); run->image = nullptr; }   /* no $clip: the image is not needed */
     pane->clip_cursor[row] = clip->modified;
     pane->clip_used[row] = true;
     pane_set_status(pane, (run->target + L" \uC2E4\uD589 \uC911...").c_str());
@@ -1409,6 +1682,13 @@ static void pane_run_handler(HWND window, PastePane *pane, int row)
         delete run;
         pane_set_status(pane, L"handler\uB97C \uC2E4\uD589\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
     }
+}
+
+/* The PH button of `row` pressed from the keyboard (PastePlus prefix + F1..F9). */
+extern "C" void pasteplus_run_handler(HWND window, int row)
+{
+    PastePane *pane = reinterpret_cast<PastePane *>(GetWindowLongPtr(window, GWLP_USERDATA));
+    if (pane && row >= 0 && row < pane->handler_count) pane_run_handler(window, pane, row);
 }
 
 static void pane_text_paste(HWND window, const std::wstring &text)
@@ -1467,6 +1747,21 @@ static void pane_paste_image(HWND window, PastePane *pane, DATA_INFO *selected)
     data_free(item);
 }
 
+/* Shows the handlers of `option` in the editor rows (initially, and again after PasteHandler.json was edited by hand). */
+static void pane_load_handlers(PastePane *pane)
+{
+    pane->handler_count = min(16, max(3, option.config_handler_count));
+    for (int row = 0; row < 16; row++) {
+        const auto &handler = option.config_handlers[row];
+        SendMessage(pane->handler_type[row], CB_SETCURSEL, handler_type_index(handler.type, row), 0);
+        SendMessage(pane->handler_if[row], CB_SETCURSEL, handler_if_index(handler.if_type), 0);
+        SetWindowText(pane->handler_condition[row], handler.condition);
+        SetWindowText(pane->handler_edit[row * 2], handler.formats);
+        SetWindowText(pane->handler_edit[row * 2 + 1], handler.script);
+    }
+    ZeroMemory(pane->clip_used, sizeof(pane->clip_used));
+}
+
 static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM parameter, LPARAM data)
 {
     PastePane *pane = reinterpret_cast<PastePane *>(GetWindowLongPtr(window, GWLP_USERDATA));
@@ -1476,8 +1771,9 @@ static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM parameter, L
         SetWindowLongPtr(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pane));
         pane->handler_count = min(16, max(3, option.config_handler_count));
         pane->handler_title = pane_control(window, L"STATIC", L"Paste Handler", SS_OWNERDRAW, 2000);
-        static const wchar_t *handler_titles[] = { L"type", L"tool", L"Handler (ps1/cmd/bat/exe)" };
-        for (int column = 0; column < 3; column++)
+        pane->handler_hint = pane_control(window, L"STATIC", L"To run handler with clip, click PH#", SS_LEFT | SS_NOPREFIX, 107);
+        static const wchar_t *handler_titles[] = { L"TYPE", L"IF", L"CONDITION", L"TOOL DESCRIPTION", L"HANDLER(bat,cmd,ps1,exe)" };
+        for (int column = 0; column < 5; column++)
             pane->handler_header[column] = pane_control(window, L"STATIC", handler_titles[column], SS_LEFT, 2001 + column);
         for (int row = 0; row < 16; row++) {
             wchar_t label[8];
@@ -1489,6 +1785,11 @@ static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM parameter, L
             pane->handler_type[row] = pane_control(window, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 2400 + row);
             for (const wchar_t *name : handler_types) SendMessage(pane->handler_type[row], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
             SendMessage(pane->handler_type[row], CB_SETCURSEL, handler_type_index(option.config_handlers[row].type, row), 0);
+            pane->handler_if[row] = pane_control(window, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 2600 + row);
+            for (const wchar_t *name : handler_ifs) SendMessage(pane->handler_if[row], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+            SendMessage(pane->handler_if[row], CB_SETCURSEL, handler_if_index(option.config_handlers[row].if_type), 0);
+            pane->handler_condition[row] = pane_control(window, L"EDIT", option.config_handlers[row].condition, ES_AUTOHSCROLL | WS_TABSTOP, 2700 + row);
+            SendMessage(pane->handler_condition[row], EM_SETLIMITTEXT, 255, 0);
             for (int column = 0; column < 2; column++) {
                 const wchar_t *text = column == 0 ? option.config_handlers[row].formats : option.config_handlers[row].script;
                 HWND edit = pane_control(window, L"EDIT", text, ES_AUTOHSCROLL | WS_TABSTOP, 2100 + row * 2 + column);
@@ -1496,20 +1797,6 @@ static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM parameter, L
                 pane->handler_edit[row * 2 + column] = edit;
             }
         }
-        /* PH1 and PH2 are fixed slots (no delete button); an empty slot gets its default. */
-        auto seed = [&](int row, const wchar_t *tool, const wchar_t *script_name) {
-            const auto &saved = option.config_handlers[row];
-            bool legacy = !lstrcmpi(saved.script, L"builtin");   /* PH1 once used the built-in text extraction */
-            if ((*saved.formats || *saved.script) && !legacy) return;
-            wchar_t path[MAX_PATH];
-            GetModuleFileName(nullptr, path, ARRAYSIZE(path));
-            PathRemoveFileSpec(path);
-            PathAppend(path, script_name);
-            SetWindowText(pane->handler_edit[row * 2], tool);
-            SetWindowText(pane->handler_edit[row * 2 + 1], path);
-        };
-        seed(0, L"\uD604\uC7AC clip image\uB85C\uBD80\uD130 text \uCD94\uCD9C", L"extract_text.ps1");
-        seed(1, L"\uD604\uC7AC text clip\uC5D0\uC11C enter\uB97C \uC81C\uAC70\uD558\uC5EC 1\uC904\uB85C \uB9CC\uB4E4\uAE30", L"remove_enter.ps1");
         EnableWindow(pane->handler_delete[0], FALSE);
         for (int row = 0; row < 16; row++) {
             pane->handler_folder[row] = pane_control(window, L"BUTTON", L"", BS_OWNERDRAW, 2500 + row);
@@ -1519,12 +1806,33 @@ static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM parameter, L
         EnableWindow(pane->handler_delete[1], FALSE);
         pane->handler_add = pane_control(window, L"BUTTON", L"+", BS_OWNERDRAW | WS_TABSTOP, 2200);
         pasteplus_button_style(pane->handler_add, PASTEPLUS_BUTTON_ICON);
-        pane->information = pane_control(window, L"STATIC", L"", SS_LEFT, 100);
+        pane->information = pane_text_label(window, L"", 0, 100);
         pane->info_title = pane_control(window, L"STATIC", L"Current Clip Info", SS_OWNERDRAW, 106);
-        pane->status = pane_control(window, L"STATIC", L"status: ", SS_LEFT | SS_NOPREFIX, 101);
+        pane->info_hint = pane_control(window, L"STATIC", L"To paste proper clip format, select the clip BOX", SS_LEFT | SS_NOPREFIX, 108);
+        LOGFONT hint_face = {};
+        GetObject(GetStockObject(DEFAULT_GUI_FONT), sizeof(hint_face), &hint_face);
+        hint_face.lfWeight = FW_BOLD;
+        pane->hint_font = CreateFontIndirect(&hint_face);
+        if (pane->hint_font) {
+            SendMessage(pane->handler_hint, WM_SETFONT, reinterpret_cast<WPARAM>(pane->hint_font), TRUE);
+            SendMessage(pane->info_hint, WM_SETFONT, reinterpret_cast<WPARAM>(pane->hint_font), TRUE);
+        }
+        /* A read-only edit rather than a label, so the text can be selected and copied; it keeps the label look (no border). */
+        pane->status = pane_text_label(window, L"status: ", ES_AUTOVSCROLL | WS_VSCROLL, 101);
         pane->result_label = pane_control(window, L"STATIC", L"result", SS_CENTER | SS_CENTERIMAGE | WS_BORDER, 104);
         pane->extracted = pane_control(window, L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, 103);
-        pane->handler_call = pane_control(window, L"STATIC", L"", SS_LEFTNOWORDWRAP | SS_NOPREFIX, 105);
+        /* Rich edit, so the usage text can be selected and the guide path in it can be a link. */
+        LoadLibrary(L"Msftedit.dll");
+        pane->handler_call = pane_control(window, L"RICHEDIT50W", L"", ES_MULTILINE | ES_READONLY | ES_NOHIDESEL, 105);
+        if (pane->handler_call) {
+            SendMessage(pane->handler_call, EM_SETEVENTMASK, 0, ENM_LINK);
+            SendMessage(pane->handler_call, EM_SETBKGNDCOLOR, 0, static_cast<LPARAM>(dark_mode_get_color(COLOR_BTNFACE)));
+            CHARFORMAT2 base = {};
+            base.cbSize = sizeof(base);
+            base.dwMask = CFM_COLOR;
+            base.crTextColor = dark_mode_get_color(COLOR_WINDOWTEXT);
+            SendMessage(pane->handler_call, EM_SETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&base));
+        }
         pane_update_call(pane);
         return 0;
     }
@@ -1563,11 +1871,14 @@ static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM parameter, L
         if (identifier >= 2100 && identifier < 2100 + 32) {
             if (HIWORD(parameter) == EN_SETFOCUS) pane_reveal(window, pane, reinterpret_cast<HWND>(data));
             else if (HIWORD(parameter) == EN_CHANGE) {
-                if (identifier == 2101) pane_update_call(pane);
                 if (identifier & 1) pane_update_folder(pane, (identifier - 2100) / 2);
             }
         } else if (identifier >= 2400 && identifier < 2400 + 16) {
             if (HIWORD(parameter) == CBN_SETFOCUS) pane_reveal(window, pane, reinterpret_cast<HWND>(data));
+        } else if (identifier >= 2600 && identifier < 2600 + 16) {
+            if (HIWORD(parameter) == CBN_SETFOCUS) pane_reveal(window, pane, reinterpret_cast<HWND>(data));
+        } else if (identifier >= 2700 && identifier < 2700 + 16) {
+            if (HIWORD(parameter) == EN_SETFOCUS) pane_reveal(window, pane, reinterpret_cast<HWND>(data));
         } else if (identifier >= 2010 && identifier < 2010 + 16) {
             pane_run_handler(window, pane, identifier - 2010);
         } else if (identifier >= 2500 && identifier < 2500 + 16) {
@@ -1616,6 +1927,9 @@ static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM parameter, L
             wchar_t clip[64];
             wsprintf(clip, L"\r\nclip %d of %d (", run->number, run->count);
             message += std::wstring(clip) + clip_date_text(run->clip_time) + L")";
+            std::wstring command = run->command;
+            if (command.size() > 400) { command.resize(400); command += L"..."; }
+            message += L"\r\ncommand: " + command;
             std::wstring log;
             bool newline = false;
             for (wchar_t character : run->log) {
@@ -1638,6 +1952,12 @@ static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM parameter, L
         return 0;
     }
     case WM_CTLCOLORSTATIC:
+        if (reinterpret_cast<HWND>(data) == pane->status || reinterpret_cast<HWND>(data) == pane->information) {
+            HDC context = reinterpret_cast<HDC>(parameter);
+            SetTextColor(context, dark_mode_get_color(COLOR_WINDOWTEXT));
+            SetBkColor(context, dark_mode_get_color(COLOR_BTNFACE));
+            return reinterpret_cast<LRESULT>(dark_mode_get_brush(COLOR_BTNFACE));
+        }
         /* A read-only edit would be drawn gray; the extracted text box stays white like an input box. */
         if (reinterpret_cast<HWND>(data) == pane->extracted) {
             HDC context = reinterpret_cast<HDC>(parameter);
@@ -1645,9 +1965,35 @@ static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM parameter, L
             SetBkColor(context, dark_mode_get_color(COLOR_WINDOW));
             return reinterpret_cast<LRESULT>(dark_mode_get_brush(COLOR_WINDOW));
         }
+        if (reinterpret_cast<HWND>(data) == pane->handler_hint || reinterpret_cast<HWND>(data) == pane->info_hint) {
+            HDC context = reinterpret_cast<HDC>(parameter);
+            SetTextColor(context, dark_mode_is_dark() ? RGB(110, 170, 255) : RGB(0, 90, 200));
+            SetBkColor(context, dark_mode_get_color(COLOR_WINDOW));
+            return reinterpret_cast<LRESULT>(dark_mode_get_brush(COLOR_WINDOW));
+        }
         break;
+    case WM_NOTIFY: {
+        const NMHDR *header = reinterpret_cast<const NMHDR *>(data);
+        if (header->idFrom == 105 && header->code == EN_LINK) {
+            static POINT press;   /* where the button went down on the link */
+            const ENLINK *link = reinterpret_cast<const ENLINK *>(data);
+            if (link->msg == WM_LBUTTONDOWN) GetCursorPos(&press);
+            if (link->msg == WM_LBUTTONUP) {
+                /* only a click opens the guide; dragging over the link selects its text */
+                POINT release;
+                GetCursorPos(&release);
+                CHARRANGE selection = {};
+                SendMessage(link->nmhdr.hwndFrom, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+                if (selection.cpMin == selection.cpMax && abs(release.x - press.x) <= GetSystemMetrics(SM_CXDRAG) &&
+                    abs(release.y - press.y) <= GetSystemMetrics(SM_CYDRAG)) open_guide(window);
+            }
+            return 0;
+        }
+        break;
+    }
     case WM_NCDESTROY:
         pane_clear(pane);
+        if (pane->hint_font) DeleteObject(pane->hint_font);
         delete pane;
         SetWindowLongPtr(window, GWLP_USERDATA, 0);
         break;
@@ -1681,6 +2027,8 @@ extern "C" void pasteplus_refresh(HWND window, DATA_INFO *item)
 {
     PastePane *pane = reinterpret_cast<PastePane *>(GetWindowLongPtr(window, GWLP_USERDATA));
     if (!pane) return;
+    int reloaded = pastehandler_reload(&option);   /* the user may have edited PasteHandler.json by hand */
+    if (reloaded == PASTEHANDLER_LOAD_OK) pane_load_handlers(pane);
     pane_clear(pane);
     pane->snapshot = item ? data_create_item(item->title, FALSE, nullptr) : nullptr;
     if (pane->snapshot) {
@@ -1752,6 +2100,8 @@ extern "C" void pasteplus_refresh(HWND window, DATA_INFO *item)
         SetWindowText(pane->extracted, edit_line_breaks(pane->latest_text).c_str());
         pane_set_status(pane, pane->handler_message.c_str());
     }
+    if (reloaded == PASTEHANDLER_LOAD_INVALID)
+        pane_set_status(pane, L"PasteHandler.json\uC744 \uC77D\uC744 \uC218 \uC5C6\uC5B4 \uC774\uC804 \uC124\uC815\uC744 \uC720\uC9C0\uD569\uB2C8\uB2E4.");
     pane_layout(window, pane);
 }
 

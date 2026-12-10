@@ -18,6 +18,10 @@ extern "C" {
 HWND pasteplus_create(HINSTANCE instance, HWND owner, int identifier);
 HWND pasteplus_symbols_create(HINSTANCE instance, HWND owner, int identifier);
 void pasteplus_refresh(HWND window, DATA_INFO *item);
+/* Applies the edited paste handler rows if they changed; a null or missing window is ignored. */
+void pasteplus_save_handlers(HWND window);
+/* Presses the PH button of `row` (0 = PH1) as if it had been clicked; rows that are not defined are ignored. */
+void pasteplus_run_handler(HWND window, int row);
 /* Called when the viewer hides: applies the edited paste handler rows if they changed and restarts every PH button from the newest clip. */
 void pasteplus_on_hide(HWND window);
 /* Flat colored push button. The button needs BS_OWNERDRAW; its parent forwards WM_DRAWITEM to pasteplus_button_draw. */

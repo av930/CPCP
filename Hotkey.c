@@ -8,6 +8,8 @@ static HHOOK capture_hook;
 static HWND capture_edit;
 static UINT capture_modifiers;
 static BOOL capture_caps;
+static BOOL capture_prefix;		// the edit takes only the modifiers (the F1..F9 key after them is chosen by the program)
+#define PREFIX_PROP TEXT("CM.HotkeyPrefix")
 
 BOOL cm_hotkey_parse(const TCHAR *text, CM_HOTKEY *hotkey)
 {
@@ -53,6 +55,17 @@ BOOL cm_hotkey_parse(const TCHAR *text, CM_HOTKEY *hotkey)
     return hotkey->key != 0 && (hotkey->modifiers != 0 || hotkey->caps);
 }
 
+// A prefix is modifiers (and CapsLock) only, such as "Win" or "Ctrl+Shift"; fills hotkey->modifiers / caps, key stays 0.
+BOOL cm_hotkey_parse_prefix(const TCHAR *text, CM_HOTKEY *hotkey)
+{
+    TCHAR full[72];
+    if (!*text || lstrlen(text) > 60) return FALSE;
+    wsprintf(full, TEXT("%s+F1"), text);   // a key typed in the prefix itself would collide with this "F1"
+    if (!cm_hotkey_parse(full, hotkey) || hotkey->key != VK_F1) return FALSE;
+    hotkey->key = 0;
+    return TRUE;
+}
+
 static void capture_key(UINT key)
 {
     TCHAR text[64] = TEXT(""), name[32];
@@ -61,6 +74,11 @@ static void capture_key(UINT key)
     if (capture_modifiers & MOD_SHIFT) lstrcat(text, TEXT("Shift+"));
     if (capture_modifiers & MOD_WIN) lstrcat(text, TEXT("Win+"));
     if (capture_caps) lstrcat(text, TEXT("CapsLock+"));
+    if (capture_prefix) {
+        int length = lstrlen(text);
+        if (length) { text[length - 1] = 0; SetWindowText(capture_edit, text); }
+        return;
+    }
     if (key == VK_SPACE) lstrcpy(name, TEXT("SPACE"));
     else if ((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9')) { name[0] = (TCHAR)key; name[1] = 0; }
     else if (key >= VK_F1 && key <= VK_F24) wsprintf(name, TEXT("F%d"), key - VK_F1 + 1);
@@ -85,7 +103,11 @@ static LRESULT CALLBACK capture_proc(int code, WPARAM parameter, LPARAM data)
     if (modifier) {
         if (down) capture_modifiers |= modifier;
         else capture_modifiers &= ~modifier;
-    } else if (key->vkCode == VK_CAPITAL) capture_caps = down;
+        if (down && capture_prefix) capture_key(0);
+    } else if (key->vkCode == VK_CAPITAL) {
+        capture_caps = down;
+        if (down && capture_prefix) capture_key(0);
+    }
     else if (key->vkCode == VK_TAB && capture_modifiers == 0 && !capture_caps)
         return CallNextHookEx(capture_hook, code, parameter, data);
     else if (down && capture_modifiers == 0 && !capture_caps && (key->vkCode == VK_BACK || key->vkCode == VK_DELETE))
@@ -102,6 +124,7 @@ static LRESULT CALLBACK hotkey_edit_proc(HWND window, UINT message, WPARAM param
         SendMessage((HWND)main_window, WM_UNREGIST_HOTKEY, 0, 0);
         capture_edit = window;
         capture_caps = FALSE;
+        capture_prefix = GetProp(window, PREFIX_PROP) != NULL;
         capture_modifiers = 0;
         capture_hook = SetWindowsHookEx(WH_KEYBOARD_LL, capture_proc, GetModuleHandle(NULL), 0);
     } else if (message == WM_KILLFOCUS || message == WM_NCDESTROY) {
@@ -120,12 +143,19 @@ static LRESULT CALLBACK hotkey_edit_proc(HWND window, UINT message, WPARAM param
             parameter != VK_SHIFT && parameter != VK_LWIN && parameter != VK_RWIN && parameter != VK_CAPITAL)
             capture_key((UINT)parameter);
     }
+    if (message == WM_NCDESTROY) RemoveProp(window, PREFIX_PROP);
     return DefSubclassProc(window, message, parameter, data);
 }
 
 void cm_hotkey_edit(HWND edit, HWND main_window)
 {
     SetWindowSubclass(edit, hotkey_edit_proc, 1, (DWORD_PTR)main_window);
+}
+
+void cm_hotkey_prefix_edit(HWND edit, HWND main_window)
+{
+    SetProp(edit, PREFIX_PROP, (HANDLE)1);
+    cm_hotkey_edit(edit, main_window);
 }
 
 BOOL cm_hotkey_capturing(void)

@@ -270,6 +270,7 @@ typedef struct _OPTION_INFO {
 	TCHAR config_hotkey_favorites[64];
 	TCHAR config_hotkey_paste[64];
 	TCHAR config_hotkey_pastenext[64];
+	TCHAR config_hotkey_phprefix[64];
 	int config_paste_interval;
 	int config_exclude_audio;
 	int config_exclude_image;
@@ -289,6 +290,8 @@ typedef struct _OPTION_INFO {
 	struct {
 		TCHAR formats[128];
 		TCHAR type[16];
+		TCHAR if_type[16];
+		TCHAR condition[256];
 		TCHAR pattern[256];
 		TCHAR script[2048];
 	} config_handlers[16];

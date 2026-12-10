@@ -59,6 +59,7 @@
 #include "PastePlus.h"
 #include "Hotkey.h"
 #include "Config.h"
+#include "PasteHandler.h"
 #include "WinClipHistory.h"
 
 #include "resource.h"
@@ -2494,9 +2495,14 @@ static int settings_block_exclude(HWND panel, int dpi, int offset, int x, int y,
 
 static int settings_block_handler(HWND panel, int dpi, int offset, int x, int y, int w)
 {
-	settings_place(panel, dpi, offset, 6004, x, y, w, 64);
+	settings_place(panel, dpi, offset, 6004, x, y, w, 176);
 	settings_place(panel, dpi, offset, 5116, x + 12, y + 26, w - 24, 24);
-	return 64;
+	settings_place(panel, dpi, offset, 6460, x + 12, y + 56, w - 24, 20);
+	settings_place(panel, dpi, offset, 5440, x + 12, y + 78, w - 24 - 32, 26);
+	settings_place(panel, dpi, offset, 5441, x + w - 12 - 26, y + 78, 26, 26);
+	settings_place(panel, dpi, offset, 6461, x + 12, y + 116, w - 24, 20);
+	settings_place(panel, dpi, offset, 5442, x + 12, y + 138, w - 24, 26);
+	return 176;
 }
 
 static int settings_block_program(HWND panel, int dpi, int offset, int x, int y, int w)
@@ -2776,6 +2782,22 @@ static void viewer_create_settings(const HWND hWnd)
 	SetDlgItemInt(panel, 5430, option.config_paste_interval, FALSE);
 	viewer_setting_control(panel, TEXT("STATIC"), TEXT("ms"), 0, 6431, 0, 0, 1, 1);
 	{
+		TCHAR handler_path[MAX_PATH];
+		pastehandler_get_path(handler_path);
+		viewer_setting_control(panel, TEXT("STATIC"), TEXT("PastePlus 설정파일"), 0, 6460, 0, 0, 1, 1);
+		viewer_setting_control(panel, TEXT("EDIT"), handler_path, ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP, 5440, 0, 0, 1, 1);
+		pasteplus_button_style(viewer_setting_control(panel, TEXT("BUTTON"), TEXT(""), BS_OWNERDRAW | WS_TABSTOP,
+			5441, 0, 0, 1, 1), PASTEPLUS_BUTTON_FOLDER);
+	}
+	{
+		/* Only the modifiers are typed here: Ctrl+Shift+F1 leaves "Ctrl+Shift", and <prefix>+F1..F9 then start PH1..PH9. */
+		HWND prefix_edit;
+		viewer_setting_control(panel, TEXT("STATIC"), TEXT("PastePlus 단축키 (F1,F2,F3, .. F9까지 자동맵핑)"), 0, 6461, 0, 0, 1, 1);
+		prefix_edit = viewer_setting_control(panel, TEXT("EDIT"), option.config_hotkey_phprefix,
+			ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP, 5442, 0, 0, 1, 1);
+		cm_hotkey_prefix_edit(prefix_edit, main_wnd);
+	}
+	{
 		const struct { const TCHAR *text; int id; int kind; } actions[] = {
 			{ TEXT("설정 저장"), ID_CLIPMASTER_SAVE, PASTEPLUS_BUTTON_PRIMARY },
 			{ TEXT("저장 후 재시작"), 5483, PASTEPLUS_BUTTON_PRIMARY },
@@ -2797,13 +2819,17 @@ static void viewer_create_settings(const HWND hWnd)
 static BOOL viewer_save_settings(const HWND hWnd)
 {
 	HWND panel = GetDlgItem(hWnd, ID_CLIPMASTER_PANEL);
-	OPTION_INFO previous = option;
-	OPTION_INFO candidate = option;
+	OPTION_INFO previous;
+	OPTION_INFO candidate;
 	const CLIPMASTER_SETTING *setting;
 	int index;
 	UINT value;
 	BOOL valid;
 	TCHAR error[256];
+	// handler edits on the PastePlus tab are saved together with the settings
+	pasteplus_save_handlers(GetDlgItem(hWnd, ID_CLIPMASTER_PASTEPLUS));
+	previous = option;
+	candidate = option;
 	for (index = 0; index < ARRAYSIZE(clipmaster_settings); index++) {
 		int field = index < 9 ? index : index + 1;
 		setting = &clipmaster_settings[index];
@@ -2865,6 +2891,14 @@ static BOOL viewer_save_settings(const HWND hWnd)
 		return FALSE;
 	}
 	candidate.config_paste_interval = (int)value;
+	GetDlgItemText(panel, 5442, candidate.config_hotkey_phprefix, ARRAYSIZE(candidate.config_hotkey_phprefix));
+	if (*candidate.config_hotkey_phprefix) {
+		CM_HOTKEY prefix;
+		if (!cm_hotkey_parse_prefix(candidate.config_hotkey_phprefix, &prefix)) {
+			SetDlgItemText(panel, ID_CLIPMASTER_STATUS, TEXT("PastePlus 단축키는 Ctrl, Alt, Shift, Win, CapsLock 중에서 입력해 주세요."));
+			return FALSE;
+		}
+	}
 	option = candidate;
 	if (!SendMessage(main_wnd, WM_CONFIG_APPLY, 0, (LPARAM)&previous)) {
 		option = previous;
@@ -3648,6 +3682,9 @@ static BOOL viewer_close(const HWND hWnd)
 	// サイズの強制保存
 	SendMessage(hWnd, WM_EXITSIZEMOVE, 0, 0);
 
+	// PastePlus tab: paste handler edits are saved before the window goes away
+	pasteplus_save_handlers(GetDlgItem(hWnd, ID_CLIPMASTER_PASTEPLUS));
+
 	// ビューアを閉じる時に実行するツール
 	tool_execute_all(hWnd, CALLTYPE_VIEWER_CLOSE, NULL);
 
@@ -4138,6 +4175,11 @@ static LRESULT CALLBACK viewer_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 		viewer_select_tab(hWnd, (int)wParam);
 		break;
 
+	case WM_VIEWER_RUN_HANDLER:
+		// PastePlus prefix + F1..F9: wParam is the row (0 = PH1)
+		pasteplus_run_handler(GetDlgItem(hWnd, ID_CLIPMASTER_PASTEPLUS), (int)wParam);
+		break;
+
 	case WM_SHOWWINDOW:
 		// Viewer hidden (tray): save the paste handler edits and restart the PH buttons from the newest clip.
 		if (wParam == FALSE && lParam == 0) pasteplus_on_hide(GetDlgItem(hWnd, ID_CLIPMASTER_PASTEPLUS));
@@ -4162,6 +4204,19 @@ static LRESULT CALLBACK viewer_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 			break;
 		case 5485:
 			PostMessage(main_wnd, WM_CLOSE, 0, 0);
+			break;
+		case 5441:
+			{
+				TCHAR path[MAX_PATH], parameters[MAX_PATH + 16];
+				pastehandler_get_path(path);
+				if (PathFileExists(path)) {
+					wsprintf(parameters, TEXT("/select,\"%s\""), path);
+					ShellExecute(hWnd, TEXT("open"), TEXT("explorer.exe"), parameters, NULL, SW_SHOWNORMAL);
+				} else {
+					PathRemoveFileSpec(path);
+					ShellExecute(hWnd, TEXT("open"), path, NULL, NULL, SW_SHOWNORMAL);
+				}
+			}
 			break;
 		case ID_CLIPMASTER_FIND:
 			SendMessage(hWnd, WM_TILE_SEARCH, 0, 0);

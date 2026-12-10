@@ -74,6 +74,7 @@ function Get-TargetFiles([string]$binDir) {
 		(Join-Path $binDir "CPCPHook.dll")    = "CPCPHook.dll"
 		(Join-Path $InstallerDir "extract_text.ps1") = "extract_text.ps1"
 		(Join-Path $InstallerDir "remove_enter.ps1") = "remove_enter.ps1"
+		(Join-Path $RootDir "PasteHandler.md") = "PasteHandler.md"
 		(Join-Path $RootDir "readme_jp.txt")  = "readme_jp.txt"
 		(Join-Path $RootDir "readme_en.txt")  = "readme_en.txt"
 		(Join-Path $RootDir "readme_de.txt")  = "readme_de.txt"

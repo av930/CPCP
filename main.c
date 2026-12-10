@@ -3,6 +3,7 @@
 #define APP_HOTKEY_FAVORITES 0x7F03
 #define APP_HOTKEY_PASTE 0x7F04
 #define APP_HOTKEY_PASTENEXT 0x7F05
+#define APP_HOTKEY_PH1 0x7F10	/* PastePlus prefix + F1..F9 start PH1..PH9: 0x7F10 .. 0x7F18 */
 /*
  * CPCP
  *
@@ -1468,6 +1469,12 @@ static void regist_hotkey(const HWND hWnd, const BOOL show_err)
 			if (cm_hotkey_parse(option.config_hotkey_pastenext, &key)) needs_hook = TRUE;
 			else config_hotkeys_ready = FALSE;
 		}
+		// PastePlus prefix + F1..F9 is matched by the hook, so a Ctrl/Shift/Alt prefix needs no nine RegisterHotKey calls
+		if (*option.config_hotkey_phprefix) {
+			CM_HOTKEY key;
+			if (cm_hotkey_parse_prefix(option.config_hotkey_phprefix, &key)) needs_hook = TRUE;
+			else config_hotkeys_ready = FALSE;
+		}
 		if (needs_hook && config_hotkey_hook == NULL) {
 			paste_next_modifiers = (GetAsyncKeyState(VK_CONTROL) < 0 ? MOD_CONTROL : 0) |
 				(GetAsyncKeyState(VK_MENU) < 0 ? MOD_ALT : 0) | (GetAsyncKeyState(VK_SHIFT) < 0 ? MOD_SHIFT : 0) |
@@ -1528,6 +1535,14 @@ static BOOL paste_next_match(const TCHAR *text, const DWORD virtkey)
 		key.caps == caps_lock_held;
 }
 
+// The held modifiers are the PastePlus prefix and the F-key names a PH that is defined (F1 = PH1).
+static BOOL ph_hotkey_match(const DWORD virtkey, const UINT modifiers)
+{
+	CM_HOTKEY prefix;
+	return cm_hotkey_parse_prefix(option.config_hotkey_phprefix, &prefix) && prefix.modifiers == modifiers &&
+		prefix.caps == caps_lock_held && (int)(virtkey - VK_F1) < option.config_handler_count;
+}
+
 static LRESULT CALLBACK config_hotkey_proc(int nCode, WPARAM wParam, LPARAM lParam)
 {
 	KBDLLHOOKSTRUCT *key_info = (KBDLLHOOKSTRUCT *)lParam;
@@ -1570,6 +1585,23 @@ static LRESULT CALLBACK config_hotkey_proc(int nCode, WPARAM wParam, LPARAM lPar
 		if ((wParam == WM_KEYUP || wParam == WM_SYSKEYUP) && caps_combo_key == key_info->vkCode) {
 			caps_combo_key = 0;
 			return 1;
+		}
+		if ((wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) && key_info->vkCode >= VK_F1 && key_info->vkCode <= VK_F9) {
+			UINT held = (GetAsyncKeyState(VK_CONTROL) < 0 ? MOD_CONTROL : 0) |
+				(GetAsyncKeyState(VK_MENU) < 0 ? MOD_ALT : 0) | (GetAsyncKeyState(VK_SHIFT) < 0 ? MOD_SHIFT : 0) |
+				(GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0 ? MOD_WIN : 0);
+			if (ph_hotkey_match(key_info->vkCode, held)) {
+				if (caps_combo_key != key_info->vkCode) {
+					if (held & MOD_WIN) {
+						// keep the Start menu from opening when the Win key is released
+						keybd_event(MENU_MASK_VK, 0, 0, 0);
+						keybd_event(MENU_MASK_VK, 0, KEYEVENTF_KEYUP, 0);
+					}
+					PostMessage(FindWindow(MAIN_WND_CLASS, MAIN_WINDOW_TITLE), WM_HOTKEY, APP_HOTKEY_PH1 + key_info->vkCode - VK_F1, 0);
+				}
+				caps_combo_key = key_info->vkCode;
+				return 1;
+			}
 		}
 		if ((caps_lock_held || GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0) &&
 			(wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
@@ -2341,6 +2373,10 @@ static LRESULT CALLBACK main_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
 				suppress_clip_history = FALSE;
 				if (copied) sendkey_paste(target);
 			}
+		} else if (wParam >= APP_HOTKEY_PH1 && wParam < APP_HOTKEY_PH1 + 9) {
+			// PastePlus prefix + F1..F9: press the PH button of that number on the PastePlus tab
+			viewer_show_tab(hWnd, 2);
+			if (hViewerWnd != NULL) SendMessage(hViewerWnd, WM_VIEWER_RUN_HANDLER, wParam - APP_HOTKEY_PH1, 0);
 		} else {
 			action_execute(hWnd, ACTION_TYPE_HOTKEY, (int)wParam, TRUE);
 		}
